@@ -8,7 +8,7 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.config import BASE_DIR, IS_VERCEL, SCREENSHOTS_DIR, TAILORED_DIR, UPLOADS_DIR, get_database_url, get_gemini_api_key
+from app.config import BASE_DIR, IS_VERCEL, SCREENSHOTS_DIR, TAILORED_DIR, UPLOADS_DIR, get_gemini_api_key
 from app.database import Database
 from app.models import (
     ApiResponse,
@@ -80,11 +80,12 @@ async def health() -> dict[str, str]:
 
 @app.get("/api/env")
 async def environment_info() -> dict[str, Any]:
+    backend = "postgres" if db.is_pg else ("supabase" if db.is_supabase else "sqlite")
     return {
         "vercel": IS_VERCEL,
-        "persistent_db": (not IS_VERCEL) or (bool(get_database_url()) and db.is_pg),
-        "db_backend": "postgres" if db.is_pg else "sqlite",
-        "db_error": db.pg_error,
+        "persistent_db": (not IS_VERCEL) or db.is_pg or db.is_supabase,
+        "db_backend": backend,
+        "db_error": db.db_error or db.pg_error,
         "browser_auto_apply": is_playwright_available(),
     }
 

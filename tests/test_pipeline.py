@@ -623,7 +623,7 @@ def test_vercel_entrypoint_and_env_endpoint(monkeypatch: pytest.MonkeyPatch) -> 
     env_data = client.get("/api/env").json()
     assert "vercel" in env_data
     assert "persistent_db" in env_data
-    assert env_data["db_backend"] in ("sqlite", "postgres")
+    assert env_data["db_backend"] in ("sqlite", "postgres", "supabase")
 
     monkeypatch.setattr("app.main.IS_VERCEL", True)
     monkeypatch.setattr("app.services.portals.IS_VERCEL", True)
@@ -637,3 +637,148 @@ def test_vercel_entrypoint_and_env_endpoint(monkeypatch: pytest.MonkeyPatch) -> 
         endpoint = getattr(route, "endpoint", None)
         if endpoint is not None:
             typing.get_type_hints(endpoint)
+
+
+def test_supabase_rest_backend_fallback_and_crud(tmp_path: Path) -> None:
+    import json
+    import httpx
+    from urllib.parse import parse_qs
+
+    # 1. Missing tables -> safe SQLite fallback with clear db_error
+    missing_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            404,
+            json={"code": "PGRST205", "message": "Could not find the table 'public.profile' in the schema cache"},
+        )
+    )
+    fallback_db = Database(
+        db_path=tmp_path / "fallback.db",
+        supabase_url="https://example.supabase.co",
+        supabase_key="sb_test_key",
+        sb_transport=missing_transport,
+    )
+    assert fallback_db.is_supabase is False
+    assert "supabase_schema.sql" in fallback_db.db_error
+
+    # 2. In-memory mock PostgREST server for profile, jobs, and runs
+    store: dict[str, list[dict]] = {"profile": [], "jobs": [], "runs": []}
+    counters = {"jobs": 0, "runs": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        qs = parse_qs(request.url.query.decode() if isinstance(request.url.query, bytes) else str(request.url.query))
+        rows = store[table]
+
+        def matches(row: dict) -> bool:
+            for k, vals in qs.items():
+                if k in ("select", "order", "limit", "offset", "on_conflict"):
+                    continue
+                val = vals[0]
+                if val.startswith("eq."):
+                    target = val[3:]
+                    if str(row.get(k)) != target:
+                        return False
+                elif val.startswith("neq."):
+                    target = val[4:]
+                    if str(row.get(k)) == target:
+                        return False
+                elif val.startswith("in.(") and val.endswith(")"):
+                    allowed = {x.strip() for x in val[4:-1].split(",") if x.strip()}
+                    if str(row.get(k)) not in allowed:
+                        return False
+            return True
+
+        if request.method == "GET":
+            matched = [dict(r) for r in rows if matches(r)]
+            if "limit" in qs:
+                offset = int(qs.get("offset", ["0"])[0])
+                limit = int(qs["limit"][0])
+                matched = matched[offset : offset + limit]
+            return httpx.Response(200, json=matched)
+
+        if request.method == "POST":
+            payload = json.loads(request.content.decode("utf-8"))
+            items = payload if isinstance(payload, list) else [payload]
+            created: list[dict] = []
+            for item in items:
+                if table == "profile":
+                    rows[:] = [r for r in rows if r.get("id") != item.get("id")]
+                    rows.append(dict(item))
+                    created.append(dict(item))
+                else:
+                    counters[table] += 1
+                    new_row = {"id": counters[table], **item}
+                    rows.append(new_row)
+                    created.append(dict(new_row))
+            return httpx.Response(201, json=created)
+
+        if request.method == "PATCH":
+            patch_data = json.loads(request.content.decode("utf-8"))
+            updated: list[dict] = []
+            for r in rows:
+                if matches(r):
+                    r.update(patch_data)
+                    updated.append(dict(r))
+            return httpx.Response(200, json=updated)
+
+        if request.method == "DELETE":
+            deleted = [dict(r) for r in rows if matches(r)]
+            store[table] = [r for r in rows if not matches(r)]
+            return httpx.Response(200, json=deleted)
+
+        return httpx.Response(405, json={"error": "method not allowed"})
+
+    sb_db = Database(
+        db_path=tmp_path / "unused.db",
+        supabase_url="https://example.supabase.co",
+        supabase_key="sb_test_key",
+        sb_transport=httpx.MockTransport(handler),
+    )
+    assert sb_db.is_supabase is True
+    assert sb_db.db_error == ""
+
+    prof = sb_db.get_profile()
+    prof.full_name = "Mohammed Rashil"
+    sb_db.save_profile(prof)
+    assert sb_db.get_profile().full_name == "Mohammed Rashil"
+
+    job1 = JobRecord(
+        external_id="sb-1",
+        source="linkedin",
+        title="AI Developer",
+        company="CloudUAE",
+        location="Dubai",
+        url="https://example.com/1",
+        apply_url="https://example.com/1/apply",
+    )
+    job2 = JobRecord(
+        external_id="sb-2",
+        source="naukrigulf",
+        title="Data Analyst",
+        company="FinData",
+        location="Abu Dhabi",
+        url="https://example.com/2",
+        apply_url="https://example.com/2/apply",
+    )
+    ins, ex = sb_db.upsert_jobs([job1, job2, job1])
+    assert (ins, ex) == (2, 1)
+
+    sb_db.update_job(1, status="applied", match_score=91, matched_skills=["Python"])
+    stats = sb_db.get_stats()
+    assert stats["total"] == 2
+    assert stats["applied"] == 1
+    assert len(sb_db.list_jobs(status="applied")) == 1
+    assert len(sb_db.list_jobs(status="active")) == 1
+    assert sb_db.is_already_applied(job1) is True
+
+    # delete_all_jobs keeps applied history intact
+    assert sb_db.delete_all_jobs() == 1
+    assert sb_db.get_stats()["applied"] == 1
+
+    run_id = sb_db.create_run()
+    sb_db.update_run(run_id, logs=["step 1"], fetched_count=2)
+    assert sb_db.stop_stale_runs() == 1
+    runs = sb_db.list_runs()
+    assert runs[0]["status"] == "stopped"
+    assert runs[0]["logs"] == ["step 1"]
+    assert sb_db.clear_runs() == 1

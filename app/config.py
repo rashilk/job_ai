@@ -34,6 +34,19 @@ def get_database_url() -> str:
     ).strip()
 
 
+def get_supabase_url() -> str:
+    return os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+
+
+def get_supabase_key() -> str:
+    return (
+        os.getenv("SUPABASE_KEY")
+        or os.getenv("SUPABASE_SECRET_KEY")
+        or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        or ""
+    ).strip()
+
+
 def get_gemini_api_key() -> str:
     return os.getenv("GEMINI_API_KEY", "").strip()
 
