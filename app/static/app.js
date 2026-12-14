@@ -1,4 +1,5 @@
 const state = {
+  user: null,
   profile: null,
   jobs: [],
   appliedJobs: [],
@@ -22,6 +23,9 @@ async function api(url, options = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith("/api/auth/")) {
+      showAuthScreen();
+    }
     throw new Error(data.detail || data.message || `Request failed (${res.status})`);
   }
   return data;
@@ -764,6 +768,39 @@ function startPolling() {
   }, 2500);
 }
 
+function showAuthScreen(mode = "login") {
+  state.user = null;
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  document.getElementById("authScreen")?.classList.remove("hidden");
+  document.getElementById("dashboardContent")?.classList.add("hidden");
+  document.getElementById("topActions")?.classList.add("hidden");
+  switchAuthMode(mode);
+}
+
+function switchAuthMode(mode) {
+  const isLogin = mode !== "register";
+  document.getElementById("showLoginTabBtn")?.classList.toggle("active", isLogin);
+  document.getElementById("showRegisterTabBtn")?.classList.toggle("active", !isLogin);
+  document.getElementById("loginForm")?.classList.toggle("hidden", !isLogin);
+  document.getElementById("registerForm")?.classList.toggle("hidden", isLogin);
+}
+
+async function enterAuthenticatedApp(user) {
+  state.user = user;
+  document.getElementById("authScreen")?.classList.add("hidden");
+  document.getElementById("dashboardContent")?.classList.remove("hidden");
+  document.getElementById("topActions")?.classList.remove("hidden");
+  const badge = document.getElementById("userBadge");
+  if (badge) badge.textContent = user.full_name ? `${user.full_name} (${user.email})` : user.email;
+  await Promise.all([loadProfile(), loadStats(), loadJobs(), loadAppliedJobs()]);
+  renderJobs();
+  const latest = await loadRuns();
+  if (latest && latest.status === "running") startPolling();
+}
+
 async function loadEnvironmentNotice() {
   try {
     const env = await api("/api/env");
@@ -976,8 +1013,62 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  await Promise.all([loadEnvironmentNotice(), loadProfile(), loadStats(), loadJobs(), loadAppliedJobs()]);
-  renderJobs();
-  const latest = await loadRuns();
-  if (latest && latest.status === "running") startPolling();
+  document.getElementById("showLoginTabBtn")?.addEventListener("click", () => switchAuthMode("login"));
+  document.getElementById("showRegisterTabBtn")?.addEventListener("click", () => switchAuthMode("register"));
+  document.getElementById("loginForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: f.elements["email"].value.trim(),
+          password: f.elements["password"].value,
+        }),
+      });
+      showToast(res.message);
+      f.reset();
+      await enterAuthenticatedApp(res.data.user);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  document.getElementById("registerForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      const res = await api("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          full_name: f.elements["full_name"].value.trim(),
+          email: f.elements["email"].value.trim(),
+          password: f.elements["password"].value,
+        }),
+      });
+      showToast(res.message);
+      f.reset();
+      await enterAuthenticatedApp(res.data.user);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  document.getElementById("logoutBtn")?.addEventListener("click", async () => {
+    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    showToast("Signed out.");
+    showAuthScreen("login");
+  });
+
+  await loadEnvironmentNotice();
+  try {
+    const me = await api("/api/auth/me");
+    if (me.authenticated && me.user) {
+      await enterAuthenticatedApp(me.user);
+    } else {
+      showAuthScreen("login");
+    }
+  } catch (err) {
+    showAuthScreen("login");
+  }
 });

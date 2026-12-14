@@ -181,6 +181,17 @@ class AtsBuildPdfRequest(BaseModel):
     extra_notes: str = ""
 
 
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    full_name: str = ""
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
 class ApiResponse(BaseModel):
     ok: bool = True
     message: str = ""

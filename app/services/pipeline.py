@@ -25,15 +25,17 @@ async def tailor_single_job(
     profile: CandidateProfile,
     job: JobRecord,
     gemini: GeminiService,
+    user_id: int = 1,
 ) -> JobRecord:
     """Tailor resume for a single job and generate a dedicated tailored PDF."""
     package = await asyncio.to_thread(gemini.tailor_for_job, profile, job)
-    filename = f"resume_{job.id}_{_slugify(job.company)}_{_slugify(job.title)}.pdf"
+    filename = f"resume_u{user_id}_{job.id}_{_slugify(job.company)}_{_slugify(job.title)}.pdf"
     pdf_path = TAILORED_DIR / filename
     await asyncio.to_thread(render_resume_pdf, package.tailored_resume, pdf_path)
 
     updated = db.update_job(
         job.id,  # type: ignore[arg-type]
+        user_id=user_id,
         status="tailored" if job.status in ("discovered", "matched", "tailored") else job.status,
         tailored_resume_path=str(pdf_path),
         tailored_summary=package.tailored_summary,
@@ -54,9 +56,10 @@ async def run_full_pipeline(
     min_match_score_override: Optional[int] = None,
     dry_run: bool = False,
     cancel_event: Optional[asyncio.Event] = None,
+    user_id: int = 1,
 ) -> int:
     """Execute end-to-end job discovery, scoring, resume tailoring, and auto-application."""
-    run_id = db.create_run()
+    run_id = db.create_run(user_id=user_id)
     logs: list[str] = []
     inserted = 0
     matched_count = 0
@@ -67,14 +70,14 @@ async def run_full_pipeline(
     def log(msg: str) -> None:
         stamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
         logs.append(f"[{stamp}] {msg}")
-        db.update_run(run_id, logs=logs)
+        db.update_run(run_id, user_id=user_id, logs=logs)
 
     def check_cancelled() -> None:
         if cancel_event is not None and cancel_event.is_set():
             raise PipelineCancelled("Stopped by user.")
 
     try:
-        profile = db.get_profile()
+        profile = db.get_profile(user_id=user_id)
         if not profile.master_resume_text:
             raise ValueError("No master PDF resume uploaded yet. Please upload your PDF resume first.")
 
@@ -90,7 +93,7 @@ async def run_full_pipeline(
             profile.linkedin_url = profile.linkedin_url or parsed.linkedin_url
             profile.github_url = profile.github_url or parsed.github_url
             profile.portfolio_url = profile.portfolio_url or parsed.portfolio_url
-            db.save_profile(profile)
+            db.save_profile(profile, user_id=user_id)
             log(f"Parsed master resume for {parsed.full_name or 'candidate'}.")
 
         check_cancelled()
@@ -128,18 +131,19 @@ async def run_full_pipeline(
             if not any(stamped_check in entry for entry in existing_tail):
                 log(s_log)
 
-        inserted, skipped = db.upsert_jobs(fetched_jobs)
+        inserted, skipped = db.upsert_jobs(fetched_jobs, user_id=user_id)
         log(f"Saved {inserted} new jobs ({skipped} already in database).")
-        db.update_run(run_id, fetched_count=inserted)
+        db.update_run(run_id, user_id=user_id, fetched_count=inserted)
 
         # Fast local pre-filter across discovered jobs first (in milliseconds)
-        discovered = db.list_jobs(status="discovered", limit=200)
+        discovered = db.list_jobs(status="discovered", limit=200, user_id=user_id)
         to_score: list[JobRecord] = []
         prefiltered_out = 0
         for job in discovered:
-            if db.is_already_applied(job):
+            if db.is_already_applied(job, user_id=user_id):
                 db.update_job(
                     job.id,  # type: ignore[arg-type]
+                    user_id=user_id,
                     status="filtered_out",
                     match_reason="Duplicate of an already-applied job.",
                 )
@@ -147,7 +151,7 @@ async def run_full_pipeline(
                 continue
             ok, reason = passes_prefilter(job, profile)
             if not ok:
-                db.update_job(job.id, status="filtered_out", match_reason=reason)  # type: ignore[arg-type]
+                db.update_job(job.id, user_id=user_id, status="filtered_out", match_reason=reason)  # type: ignore[arg-type]
                 prefiltered_out += 1
             else:
                 to_score.append(job)
@@ -170,6 +174,7 @@ async def run_full_pipeline(
                     new_status = "matched" if match.match_score >= min_score else "filtered_out"
                     db.update_job(
                         job.id,  # type: ignore[arg-type]
+                        user_id=user_id,
                         match_score=match.match_score,
                         match_reason=match.match_reason,
                         matched_skills=match.matched_skills,
@@ -178,7 +183,7 @@ async def run_full_pipeline(
                     )
                     if new_status == "matched":
                         matched_count += 1
-                        db.update_run(run_id, matched_count=matched_count)
+                        db.update_run(run_id, user_id=user_id, matched_count=matched_count)
                         log(f"Matched ({match.match_score}%): {job.title} @ {job.company}")
                 except PipelineCancelled:
                     raise
@@ -186,35 +191,36 @@ async def run_full_pipeline(
                     log(f"Scoring error for {job.title} @ {job.company}: {exc}")
 
         await asyncio.gather(*(_score_one(j) for j in score_batch))
-        db.update_run(run_id, matched_count=matched_count)
+        db.update_run(run_id, user_id=user_id, matched_count=matched_count)
 
         # Tailor resumes for top matched jobs
         tailor_limit = min(max(max_apps, 5), 5) if IS_VERCEL else max(max_apps, 10)
-        to_tailor = db.list_jobs(status="matched", limit=tailor_limit)
+        to_tailor = db.list_jobs(status="matched", limit=tailor_limit, user_id=user_id)
         for job in to_tailor:
             check_cancelled()
             try:
-                updated = await tailor_single_job(db, profile, job, gemini)
+                updated = await tailor_single_job(db, profile, job, gemini, user_id=user_id)
                 tailored_count += 1
                 log(f"Tailored PDF ready: {updated.title} @ {updated.company}")
                 await asyncio.sleep(0.4)
             except Exception as exc:
                 log(f"Tailoring error for {job.title}: {exc}")
 
-        db.update_run(run_id, tailored_count=tailored_count)
+        db.update_run(run_id, user_id=user_id, tailored_count=tailored_count)
 
         if IS_VERCEL and (auto_apply or dry_run):
             log("Vercel serverless mode: Playwright desktop auto-apply is skipped. Tailored PDFs are ready for download and manual 1-click apply.")
         elif auto_apply or dry_run:
-            candidates = db.list_jobs(status="tailored", limit=max_apps)
+            candidates = db.list_jobs(status="tailored", limit=max_apps, user_id=user_id)
             mode_label = "DRY RUN" if dry_run else "FULL AUTO APPLY"
             log(f"Starting {mode_label} for up to {max_apps} tailored jobs ({len(candidates)} queued)...")
 
             for job in candidates[:max_apps]:
                 check_cancelled()
-                if db.is_already_applied(job):
+                if db.is_already_applied(job, user_id=user_id):
                     db.update_job(
                         job.id,  # type: ignore[arg-type]
+                        user_id=user_id,
                         status="filtered_out",
                         match_reason="Duplicate of an already-applied job.",
                     )
@@ -227,6 +233,7 @@ async def run_full_pipeline(
                 result = await apply_to_job(profile, job, pdf_path, gemini, dry_run=dry_run)
                 db.update_job(
                     job.id,  # type: ignore[arg-type]
+                    user_id=user_id,
                     status=result.status,
                     application_notes=result.notes,
                     screenshot_path=result.screenshot_path,
@@ -246,6 +253,7 @@ async def run_full_pipeline(
 
         db.update_run(
             run_id,
+            user_id=user_id,
             status="completed",
             finished_at=datetime.now(timezone.utc).isoformat(),
             applied_count=applied_count,
@@ -258,6 +266,7 @@ async def run_full_pipeline(
         log(f"Run stopped by user ({exc or 'cancelled'}).")
         db.update_run(
             run_id,
+            user_id=user_id,
             status="stopped",
             finished_at=datetime.now(timezone.utc).isoformat(),
             fetched_count=inserted,
@@ -272,6 +281,7 @@ async def run_full_pipeline(
         log(f"Run failed: {exc}")
         db.update_run(
             run_id,
+            user_id=user_id,
             status="failed",
             finished_at=datetime.now(timezone.utc).isoformat(),
             error=str(exc),

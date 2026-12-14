@@ -1,15 +1,40 @@
--- Run this once in your Supabase Dashboard -> SQL Editor
--- Required only when connecting via SUPABASE_URL + SUPABASE_KEY (PostgREST Data API).
--- (If connecting via direct Postgres DATABASE_URL, tables are created automatically.)
+-- Run this in your Supabase Dashboard -> SQL Editor
+-- Required when connecting via SUPABASE_URL + SUPABASE_KEY (PostgREST Data API).
+-- Supports multi-user accounts (users, profile, jobs, runs) and safely upgrades older tables.
+
+CREATE TABLE IF NOT EXISTS public.users (
+    id SERIAL PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    full_name TEXT DEFAULT '',
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS public.profile (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+    user_id INTEGER PRIMARY KEY,
     data_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'profile' AND column_name = 'id'
+    ) AND NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'profile' AND column_name = 'user_id'
+    ) THEN
+        ALTER TABLE public.profile DROP CONSTRAINT IF EXISTS profile_pkey;
+        ALTER TABLE public.profile DROP CONSTRAINT IF EXISTS profile_id_check;
+        ALTER TABLE public.profile RENAME COLUMN id TO user_id;
+        ALTER TABLE public.profile ADD PRIMARY KEY (user_id);
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS public.jobs (
     id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1,
     external_id TEXT NOT NULL,
     source TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -33,11 +58,29 @@ CREATE TABLE IF NOT EXISTS public.jobs (
     screenshot_path TEXT DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE(source, external_id)
+    UNIQUE(user_id, source, external_id)
 );
+
+ALTER TABLE public.jobs ADD COLUMN IF NOT EXISTS user_id INTEGER NOT NULL DEFAULT 1;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'jobs_source_external_id_key'
+    ) THEN
+        ALTER TABLE public.jobs DROP CONSTRAINT jobs_source_external_id_key;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'jobs_user_id_source_external_id_key'
+    ) THEN
+        ALTER TABLE public.jobs ADD CONSTRAINT jobs_user_id_source_external_id_key UNIQUE(user_id, source, external_id);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS public.runs (
     id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1,
     started_at TEXT NOT NULL,
     finished_at TEXT DEFAULT '',
     status TEXT NOT NULL,
@@ -49,3 +92,7 @@ CREATE TABLE IF NOT EXISTS public.runs (
     logs_json TEXT DEFAULT '[]',
     error TEXT DEFAULT ''
 );
+
+ALTER TABLE public.runs ADD COLUMN IF NOT EXISTS user_id INTEGER NOT NULL DEFAULT 1;
+
+NOTIFY pgrst, 'reload schema';

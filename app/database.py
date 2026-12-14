@@ -202,8 +202,8 @@ class Database:
         assert self._sb_client is not None
         headers = {"Prefer": prefer} if prefer else None
         resp = self._sb_client.request(method, f"/{table}", params=params, json=json_body, headers=headers)
-        if resp.status_code == 404 or "PGRST205" in resp.text:
-            raise RuntimeError("Supabase tables missing — run supabase_schema.sql in Supabase SQL Editor.")
+        if resp.status_code == 404 or "PGRST205" in resp.text or "PGRST204" in resp.text or "does not exist" in resp.text:
+            raise RuntimeError("Supabase tables missing or outdated — run supabase_schema.sql in Supabase SQL Editor.")
         if resp.status_code >= 400:
             raise RuntimeError(f"Supabase HTTP {resp.status_code}: {resp.text[:200]}")
         return resp
@@ -226,8 +226,8 @@ class Database:
         return rows
 
     def _check_supabase_schema(self) -> None:
-        for table in ("profile", "jobs", "runs"):
-            self._sb_request("GET", table, params={"select": "id", "limit": "1"})
+        for table, col in (("users", "id"), ("profile", "user_id"), ("jobs", "user_id"), ("runs", "user_id")):
+            self._sb_request("GET", table, params={"select": col, "limit": "1"})
 
     def _raw_connect(self) -> Any:
         if not self.is_pg:
@@ -268,9 +268,18 @@ class Database:
     def _init_schema(self) -> None:
         pk_def = "SERIAL PRIMARY KEY" if self.is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
         statements = [
+            f"""
+            CREATE TABLE IF NOT EXISTS users (
+                id {pk_def},
+                email TEXT NOT NULL UNIQUE,
+                full_name TEXT DEFAULT '',
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
             """
             CREATE TABLE IF NOT EXISTS profile (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
+                user_id INTEGER PRIMARY KEY,
                 data_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
@@ -278,6 +287,7 @@ class Database:
             f"""
             CREATE TABLE IF NOT EXISTS jobs (
                 id {pk_def},
+                user_id INTEGER NOT NULL DEFAULT 1,
                 external_id TEXT NOT NULL,
                 source TEXT NOT NULL,
                 title TEXT NOT NULL,
@@ -301,12 +311,13 @@ class Database:
                 screenshot_path TEXT DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                UNIQUE(source, external_id)
+                UNIQUE(user_id, source, external_id)
             )
             """,
             f"""
             CREATE TABLE IF NOT EXISTS runs (
                 id {pk_def},
+                user_id INTEGER NOT NULL DEFAULT 1,
                 started_at TEXT NOT NULL,
                 finished_at TEXT DEFAULT '',
                 status TEXT NOT NULL,
@@ -323,33 +334,203 @@ class Database:
         with self._connect() as conn:
             for stmt in statements:
                 conn.execute(stmt)
+            self._migrate_existing_tables(conn)
 
-    def get_profile(self) -> CandidateProfile:
+    def _migrate_existing_tables(self, conn: _SessionWrapper) -> None:
+        if self.is_pg:
+            prof_cols = {
+                r["column_name"]
+                for r in conn.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'profile'"
+                ).fetchall()
+            }
+            if "id" in prof_cols and "user_id" not in prof_cols:
+                conn.execute("ALTER TABLE profile DROP CONSTRAINT IF EXISTS profile_pkey")
+                conn.execute("ALTER TABLE profile DROP CONSTRAINT IF EXISTS profile_id_check")
+                conn.execute("ALTER TABLE profile RENAME COLUMN id TO user_id")
+                conn.execute("ALTER TABLE profile ADD PRIMARY KEY (user_id)")
+            jobs_cols = {
+                r["column_name"]
+                for r in conn.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'jobs'"
+                ).fetchall()
+            }
+            if "user_id" not in jobs_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+                conn.execute("ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_source_external_id_key")
+                conn.execute("ALTER TABLE jobs ADD CONSTRAINT jobs_user_id_source_external_id_key UNIQUE(user_id, source, external_id)")
+            runs_cols = {
+                r["column_name"]
+                for r in conn.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'runs'"
+                ).fetchall()
+            }
+            if "user_id" not in runs_cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+            return
+
+        prof_cols = {r["name"] for r in conn.execute("PRAGMA table_info(profile)").fetchall()}
+        if "id" in prof_cols and "user_id" not in prof_cols:
+            conn.execute(
+                "CREATE TABLE profile_new (user_id INTEGER PRIMARY KEY, data_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO profile_new (user_id, data_json, updated_at) SELECT id, data_json, updated_at FROM profile"
+            )
+            conn.execute("DROP TABLE profile")
+            conn.execute("ALTER TABLE profile_new RENAME TO profile")
+
+        jobs_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "user_id" not in jobs_cols:
+            conn.execute(
+                """
+                CREATE TABLE jobs_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    external_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    company TEXT NOT NULL,
+                    location TEXT DEFAULT '',
+                    remote INTEGER DEFAULT 1,
+                    url TEXT NOT NULL,
+                    apply_url TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    tags_json TEXT DEFAULT '[]',
+                    published_at TEXT DEFAULT '',
+                    match_score INTEGER DEFAULT 0,
+                    match_reason TEXT DEFAULT '',
+                    matched_skills_json TEXT DEFAULT '[]',
+                    missing_skills_json TEXT DEFAULT '[]',
+                    status TEXT DEFAULT 'discovered',
+                    tailored_resume_path TEXT DEFAULT '',
+                    tailored_summary TEXT DEFAULT '',
+                    cover_letter TEXT DEFAULT '',
+                    application_notes TEXT DEFAULT '',
+                    screenshot_path TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(user_id, source, external_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO jobs_new (
+                    id, user_id, external_id, source, title, company, location, remote,
+                    url, apply_url, description, tags_json, published_at, match_score,
+                    match_reason, matched_skills_json, missing_skills_json, status,
+                    tailored_resume_path, tailored_summary, cover_letter, application_notes,
+                    screenshot_path, created_at, updated_at
+                )
+                SELECT
+                    id, 1, external_id, source, title, company, location, remote,
+                    url, apply_url, description, tags_json, published_at, match_score,
+                    match_reason, matched_skills_json, missing_skills_json, status,
+                    tailored_resume_path, tailored_summary, cover_letter, application_notes,
+                    screenshot_path, created_at, updated_at
+                FROM jobs
+                """
+            )
+            conn.execute("DROP TABLE jobs")
+            conn.execute("ALTER TABLE jobs_new RENAME TO jobs")
+
+        runs_cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "user_id" not in runs_cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+
+    def get_user_by_email(self, email: str) -> Optional[dict[str, Any]]:
+        norm = email.strip().lower()
+        if not norm:
+            return None
         if self.is_supabase:
-            rows = self._sb_request("GET", "profile", params={"id": "eq.1", "select": "data_json"}).json()
+            rows = self._sb_request("GET", "users", params={"email": f"eq.{norm}", "select": "*"}).json()
+            return dict(rows[0]) if rows else None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE email = ?", (norm,)).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_id(self, user_id: int) -> Optional[dict[str, Any]]:
+        if self.is_supabase:
+            rows = self._sb_request("GET", "users", params={"id": f"eq.{user_id}", "select": "*"}).json()
+            return dict(rows[0]) if rows else None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            return dict(row) if row else None
+
+    def create_user(self, email: str, full_name: str, password_hash: str) -> dict[str, Any]:
+        norm_email = email.strip().lower()
+        clean_name = full_name.strip()
+        if self.get_user_by_email(norm_email):
+            raise ValueError("An account with this email already exists.")
+        now = _utc_now()
+        if self.is_supabase:
+            rows = self._sb_request(
+                "POST",
+                "users",
+                json_body={
+                    "email": norm_email,
+                    "full_name": clean_name,
+                    "password_hash": password_hash,
+                    "created_at": now,
+                },
+                prefer="return=representation",
+            ).json()
+            user = dict(rows[0])
+            existing_prof = self._sb_request("GET", "profile", params={"user_id": f"eq.{user['id']}", "select": "user_id"}).json()
+        else:
+            with self._connect() as conn:
+                if self.is_pg:
+                    row = conn.execute(
+                        "INSERT INTO users (email, full_name, password_hash, created_at) VALUES (?, ?, ?, ?) RETURNING *",
+                        (norm_email, clean_name, password_hash, now),
+                    ).fetchone()
+                    assert row is not None
+                    user = dict(row)
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO users (email, full_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                        (norm_email, clean_name, password_hash, now),
+                    )
+                    user = {
+                        "id": int(cur.lastrowid),
+                        "email": norm_email,
+                        "full_name": clean_name,
+                        "password_hash": password_hash,
+                        "created_at": now,
+                    }
+                existing_prof = conn.execute("SELECT user_id FROM profile WHERE user_id = ?", (user["id"],)).fetchall()
+
+        if not existing_prof:
+            self.save_profile(CandidateProfile(full_name=clean_name, email=norm_email), user_id=int(user["id"]))
+        return user
+
+    def get_profile(self, user_id: int = 1) -> CandidateProfile:
+        if self.is_supabase:
+            rows = self._sb_request("GET", "profile", params={"user_id": f"eq.{user_id}", "select": "data_json"}).json()
             if not rows:
                 default = CandidateProfile()
-                self.save_profile(default)
+                self.save_profile(default, user_id=user_id)
                 return default
             return CandidateProfile.model_validate_json(rows[0]["data_json"])
 
         with self._connect() as conn:
-            row = conn.execute("SELECT data_json FROM profile WHERE id = 1").fetchone()
+            row = conn.execute("SELECT data_json FROM profile WHERE user_id = ?", (user_id,)).fetchone()
             if not row:
                 default = CandidateProfile()
-                self.save_profile(default)
+                self.save_profile(default, user_id=user_id)
                 return default
             return CandidateProfile.model_validate_json(row["data_json"])
 
-    def save_profile(self, profile: CandidateProfile) -> CandidateProfile:
+    def save_profile(self, profile: CandidateProfile, user_id: int = 1) -> CandidateProfile:
         payload = profile.model_dump_json()
         now = _utc_now()
         if self.is_supabase:
             self._sb_request(
                 "POST",
                 "profile",
-                params={"on_conflict": "id"},
-                json_body={"id": 1, "data_json": payload, "updated_at": now},
+                params={"on_conflict": "user_id"},
+                json_body={"user_id": user_id, "data_json": payload, "updated_at": now},
                 prefer="resolution=merge-duplicates,return=minimal",
             )
             return profile
@@ -357,23 +538,26 @@ class Database:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO profile (id, data_json, updated_at)
-                VALUES (1, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
+                INSERT INTO profile (user_id, data_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
                     data_json = excluded.data_json,
                     updated_at = excluded.updated_at
                 """,
-                (payload, now),
+                (user_id, payload, now),
             )
         return profile
 
-    def upsert_jobs(self, jobs: list[JobRecord]) -> tuple[int, int]:
+    def upsert_jobs(self, jobs: list[JobRecord], user_id: int = 1) -> tuple[int, int]:
         """Insert new jobs while deduplicating against existing, active, and already-applied jobs."""
         inserted = 0
         existing = 0
         now = _utc_now()
         if self.is_supabase:
-            rows = self._sb_select_all("jobs", {"select": "source,external_id,title,company,url,apply_url"})
+            rows = self._sb_select_all(
+                "jobs",
+                {"select": "source,external_id,title,company,url,apply_url", "user_id": f"eq.{user_id}"},
+            )
             seen_ext: set[tuple[str, str]] = {(r["source"], r["external_id"]) for r in rows}
             seen_sig: set[tuple[str, str]] = {
                 (_norm_text(r["company"]), _norm_text(r["title"]))
@@ -402,6 +586,7 @@ class Database:
                     continue
                 to_insert.append(
                     {
+                        "user_id": user_id,
                         "external_id": job.external_id,
                         "source": job.source,
                         "title": job.title,
@@ -431,7 +616,7 @@ class Database:
                 self._sb_request(
                     "POST",
                     "jobs",
-                    params={"on_conflict": "source,external_id"},
+                    params={"on_conflict": "user_id,source,external_id"},
                     json_body=to_insert[idx : idx + 100],
                     prefer="resolution=ignore-duplicates,return=minimal",
                 )
@@ -439,7 +624,8 @@ class Database:
 
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT source, external_id, title, company, url, apply_url FROM jobs"
+                "SELECT source, external_id, title, company, url, apply_url FROM jobs WHERE user_id = ?",
+                (user_id,),
             ).fetchall()
             seen_ext: set[tuple[str, str]] = {(r["source"], r["external_id"]) for r in rows}
             seen_sig: set[tuple[str, str]] = {
@@ -472,12 +658,13 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO jobs (
-                        external_id, source, title, company, location, remote,
+                        user_id, external_id, source, title, company, location, remote,
                         url, apply_url, description, tags_json, published_at,
                         status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', ?, ?)
                     """,
                     (
+                        user_id,
                         job.external_id,
                         job.source,
                         job.title,
@@ -503,7 +690,7 @@ class Database:
                 inserted += 1
         return inserted, existing
 
-    def is_already_applied(self, job: JobRecord) -> bool:
+    def is_already_applied(self, job: JobRecord, user_id: int = 1) -> bool:
         """Return True if an applied job already matches this external_id, URL, or company+title."""
         sig_key = (_norm_text(job.company), _norm_text(job.title))
         nu_apply = _norm_url(job.apply_url)
@@ -511,12 +698,17 @@ class Database:
         if self.is_supabase:
             rows = self._sb_select_all(
                 "jobs",
-                {"select": "source,external_id,title,company,url,apply_url", "status": "eq.applied"},
+                {
+                    "select": "source,external_id,title,company,url,apply_url",
+                    "user_id": f"eq.{user_id}",
+                    "status": "eq.applied",
+                },
             )
         else:
             with self._connect() as conn:
                 rows = conn.execute(
-                    "SELECT source, external_id, title, company, url, apply_url FROM jobs WHERE status = 'applied'"
+                    "SELECT source, external_id, title, company, url, apply_url FROM jobs WHERE user_id = ? AND status = 'applied'",
+                    (user_id,),
                 ).fetchall()
         for r in rows:
             if (r["source"], r["external_id"]) == (job.source, job.external_id):
@@ -555,9 +747,9 @@ class Database:
             updated_at=row.get("updated_at") or "",
         )
 
-    def list_jobs(self, status: Optional[str] = None, limit: int = 200) -> list[JobRecord]:
+    def list_jobs(self, status: Optional[str] = None, limit: int = 200, user_id: int = 1) -> list[JobRecord]:
         if self.is_supabase:
-            params: dict[str, str] = {"select": "*", "limit": str(limit)}
+            params: dict[str, str] = {"select": "*", "user_id": f"eq.{user_id}", "limit": str(limit)}
             if status == "active":
                 params["status"] = "neq.applied"
                 params["order"] = "match_score.desc,id.desc"
@@ -575,45 +767,54 @@ class Database:
         with self._connect() as conn:
             if status == "active":
                 rows = conn.execute(
-                    "SELECT * FROM jobs WHERE status != 'applied' ORDER BY match_score DESC, id DESC LIMIT ?",
-                    (limit,),
+                    "SELECT * FROM jobs WHERE user_id = ? AND status != 'applied' ORDER BY match_score DESC, id DESC LIMIT ?",
+                    (user_id, limit),
                 ).fetchall()
             elif status == "applied":
                 rows = conn.execute(
-                    "SELECT * FROM jobs WHERE status = 'applied' ORDER BY updated_at DESC, id DESC LIMIT ?",
-                    (limit,),
+                    "SELECT * FROM jobs WHERE user_id = ? AND status = 'applied' ORDER BY updated_at DESC, id DESC LIMIT ?",
+                    (user_id, limit),
                 ).fetchall()
             elif status and status != "all":
                 rows = conn.execute(
-                    "SELECT * FROM jobs WHERE status = ? ORDER BY match_score DESC, id DESC LIMIT ?",
-                    (status, limit),
+                    "SELECT * FROM jobs WHERE user_id = ? AND status = ? ORDER BY match_score DESC, id DESC LIMIT ?",
+                    (user_id, status, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM jobs ORDER BY match_score DESC, id DESC LIMIT ?",
-                    (limit,),
+                    "SELECT * FROM jobs WHERE user_id = ? ORDER BY match_score DESC, id DESC LIMIT ?",
+                    (user_id, limit),
                 ).fetchall()
             return [self._row_to_job(r) for r in rows]
 
-    def get_job(self, job_id: int) -> Optional[JobRecord]:
+    def get_job(self, job_id: int, user_id: Optional[int] = None) -> Optional[JobRecord]:
         if self.is_supabase:
-            rows = self._sb_request("GET", "jobs", params={"id": f"eq.{job_id}", "select": "*"}).json()
+            params: dict[str, str] = {"id": f"eq.{job_id}", "select": "*"}
+            if user_id is not None:
+                params["user_id"] = f"eq.{user_id}"
+            rows = self._sb_request("GET", "jobs", params=params).json()
             return self._row_to_job(rows[0]) if rows else None
 
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM jobs WHERE id = ? AND user_id = ?", (job_id, user_id)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return self._row_to_job(row) if row else None
 
-    def update_job(self, job_id: int, **fields: Any) -> Optional[JobRecord]:
+    def update_job(self, job_id: int, user_id: Optional[int] = None, **fields: Any) -> Optional[JobRecord]:
         if not fields:
-            return self.get_job(job_id)
+            return self.get_job(job_id, user_id=user_id)
 
         mapped = _map_job_fields(fields)
         if self.is_supabase:
+            params: dict[str, str] = {"id": f"eq.{job_id}"}
+            if user_id is not None:
+                params["user_id"] = f"eq.{user_id}"
             rows = self._sb_request(
                 "PATCH",
                 "jobs",
-                params={"id": f"eq.{job_id}"},
+                params=params,
                 json_body=mapped,
                 prefer="return=representation",
             ).json()
@@ -621,20 +822,27 @@ class Database:
 
         assignments = ", ".join(f"{col} = ?" for col in mapped.keys())
         values = list(mapped.values()) + [job_id]
+        where_sql = "id = ?"
+        if user_id is not None:
+            where_sql += " AND user_id = ?"
+            values.append(user_id)
         with self._connect() as conn:
-            conn.execute(f"UPDATE jobs SET {assignments} WHERE id = ?", values)
-        return self.get_job(job_id)
+            conn.execute(f"UPDATE jobs SET {assignments} WHERE {where_sql}", values)
+        return self.get_job(job_id, user_id=user_id)
 
-    def get_stats(self) -> dict[str, int]:
+    def get_stats(self, user_id: int = 1) -> dict[str, int]:
         if self.is_supabase:
-            rows = self._sb_select_all("jobs", {"select": "status"})
+            rows = self._sb_select_all("jobs", {"select": "status", "user_id": f"eq.{user_id}"})
             counts: dict[str, int] = {}
             for row in rows:
                 st = row.get("status") or "discovered"
                 counts[st] = counts.get(st, 0) + 1
         else:
             with self._connect() as conn:
-                rows = conn.execute("SELECT status, COUNT(*) as cnt FROM jobs GROUP BY status").fetchall()
+                rows = conn.execute(
+                    "SELECT status, COUNT(*) as cnt FROM jobs WHERE user_id = ? GROUP BY status",
+                    (user_id,),
+                ).fetchall()
                 counts = {row["status"]: row["cnt"] for row in rows}
         total = sum(counts.values())
         return {
@@ -648,13 +856,13 @@ class Database:
             "failed": counts.get("failed", 0),
         }
 
-    def create_run(self) -> int:
+    def create_run(self, user_id: int = 1) -> int:
         now = _utc_now()
         if self.is_supabase:
             rows = self._sb_request(
                 "POST",
                 "runs",
-                json_body={"started_at": now, "status": "running"},
+                json_body={"user_id": user_id, "started_at": now, "status": "running"},
                 prefer="return=representation",
             ).json()
             return int(rows[0]["id"])
@@ -662,26 +870,29 @@ class Database:
         with self._connect() as conn:
             if self.is_pg:
                 row = conn.execute(
-                    "INSERT INTO runs (started_at, status) VALUES (?, 'running') RETURNING id",
-                    (now,),
+                    "INSERT INTO runs (user_id, started_at, status) VALUES (?, ?, 'running') RETURNING id",
+                    (user_id, now),
                 ).fetchone()
                 assert row is not None
                 return int(row["id"])
             cur = conn.execute(
-                "INSERT INTO runs (started_at, status) VALUES (?, 'running')",
-                (now,),
+                "INSERT INTO runs (user_id, started_at, status) VALUES (?, ?, 'running')",
+                (user_id, now),
             )
             return int(cur.lastrowid)
 
-    def update_run(self, run_id: int, **fields: Any) -> None:
+    def update_run(self, run_id: int, user_id: Optional[int] = None, **fields: Any) -> None:
         if not fields:
             return
         mapped = _map_run_fields(fields)
         if self.is_supabase:
+            params: dict[str, str] = {"id": f"eq.{run_id}"}
+            if user_id is not None:
+                params["user_id"] = f"eq.{user_id}"
             self._sb_request(
                 "PATCH",
                 "runs",
-                params={"id": f"eq.{run_id}"},
+                params=params,
                 json_body=mapped,
                 prefer="return=minimal",
             )
@@ -689,23 +900,37 @@ class Database:
 
         assignments = ", ".join(f"{col} = ?" for col in mapped.keys())
         values = list(mapped.values()) + [run_id]
+        where_sql = "id = ?"
+        if user_id is not None:
+            where_sql += " AND user_id = ?"
+            values.append(user_id)
         with self._connect() as conn:
-            conn.execute(f"UPDATE runs SET {assignments} WHERE id = ?", values)
+            conn.execute(f"UPDATE runs SET {assignments} WHERE {where_sql}", values)
 
-    def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+    def list_runs(self, limit: int = 20, user_id: int = 1) -> list[dict[str, Any]]:
         if self.is_supabase:
-            rows = self._sb_request("GET", "runs", params={"select": "*", "order": "id.desc", "limit": str(limit)}).json()
+            rows = self._sb_request(
+                "GET",
+                "runs",
+                params={"select": "*", "user_id": f"eq.{user_id}", "order": "id.desc", "limit": str(limit)},
+            ).json()
             return [_row_to_run(r) for r in rows]
 
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
             return [_row_to_run(r) for r in rows]
 
-    def delete_jobs(self, job_ids: list[int], include_applied: bool = False) -> int:
+    def delete_jobs(self, job_ids: list[int], include_applied: bool = False, user_id: int = 1) -> int:
         if not job_ids:
             return 0
         if self.is_supabase:
-            params: dict[str, str] = {"id": f"in.({','.join(str(int(jid)) for jid in job_ids)})"}
+            params: dict[str, str] = {
+                "user_id": f"eq.{user_id}",
+                "id": f"in.({','.join(str(int(jid)) for jid in job_ids)})",
+            }
             if not include_applied:
                 params["status"] = "neq.applied"
             deleted = self._sb_request("DELETE", "jobs", params=params, prefer="return=representation").json()
@@ -714,22 +939,26 @@ class Database:
 
         placeholders = ", ".join("?" for _ in job_ids)
         guard = "" if include_applied else " AND status != 'applied'"
+        params_sql: list[Any] = [user_id] + list(job_ids)
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT tailored_resume_path, screenshot_path FROM jobs WHERE id IN ({placeholders}){guard}",
-                job_ids,
+                f"SELECT tailored_resume_path, screenshot_path FROM jobs WHERE user_id = ? AND id IN ({placeholders}){guard}",
+                params_sql,
             ).fetchall()
             _unlink_job_artifacts(rows)
-            cur = conn.execute(f"DELETE FROM jobs WHERE id IN ({placeholders}){guard}", job_ids)
+            cur = conn.execute(
+                f"DELETE FROM jobs WHERE user_id = ? AND id IN ({placeholders}){guard}",
+                params_sql,
+            )
             return int(cur.rowcount)
 
-    def delete_all_jobs(self) -> int:
+    def delete_all_jobs(self, user_id: int = 1) -> int:
         """Delete all non-applied jobs while preserving applied job history."""
         if self.is_supabase:
             deleted = self._sb_request(
                 "DELETE",
                 "jobs",
-                params={"status": "neq.applied"},
+                params={"user_id": f"eq.{user_id}", "status": "neq.applied"},
                 prefer="return=representation",
             ).json()
             _unlink_job_artifacts(deleted)
@@ -737,33 +966,37 @@ class Database:
 
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT tailored_resume_path, screenshot_path FROM jobs WHERE status != 'applied'"
+                "SELECT tailored_resume_path, screenshot_path FROM jobs WHERE user_id = ? AND status != 'applied'",
+                (user_id,),
             ).fetchall()
             _unlink_job_artifacts(rows)
-            cur = conn.execute("DELETE FROM jobs WHERE status != 'applied'")
+            cur = conn.execute("DELETE FROM jobs WHERE user_id = ? AND status != 'applied'", (user_id,))
             return int(cur.rowcount)
 
-    def clear_runs(self) -> int:
+    def clear_runs(self, user_id: int = 1) -> int:
         if self.is_supabase:
             deleted = self._sb_request(
                 "DELETE",
                 "runs",
-                params={"status": "neq.running"},
+                params={"user_id": f"eq.{user_id}", "status": "neq.running"},
                 prefer="return=representation",
             ).json()
             return len(deleted)
 
         with self._connect() as conn:
-            cur = conn.execute("DELETE FROM runs WHERE status != 'running'")
+            cur = conn.execute("DELETE FROM runs WHERE user_id = ? AND status != 'running'", (user_id,))
             return int(cur.rowcount)
 
-    def stop_stale_runs(self) -> int:
+    def stop_stale_runs(self, user_id: Optional[int] = None) -> int:
         now = _utc_now()
         if self.is_supabase:
+            params: dict[str, str] = {"status": "eq.running"}
+            if user_id is not None:
+                params["user_id"] = f"eq.{user_id}"
             updated = self._sb_request(
                 "PATCH",
                 "runs",
-                params={"status": "eq.running"},
+                params=params,
                 json_body={
                     "status": "stopped",
                     "finished_at": now,
@@ -774,8 +1007,14 @@ class Database:
             return len(updated)
 
         with self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE runs SET status = 'stopped', finished_at = ?, error = 'Server restarted while run was active.' WHERE status = 'running'",
-                (now,),
-            )
+            if user_id is not None:
+                cur = conn.execute(
+                    "UPDATE runs SET status = 'stopped', finished_at = ?, error = 'Server restarted while run was active.' WHERE status = 'running' AND user_id = ?",
+                    (now, user_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE runs SET status = 'stopped', finished_at = ?, error = 'Server restarted while run was active.' WHERE status = 'running'",
+                    (now,),
+                )
             return int(cur.rowcount)

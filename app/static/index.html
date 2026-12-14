@@ -15,7 +15,8 @@
         <p class="subtitle">Multi-Source Job Finder • Gemini PDF Tailoring • ATS Auto-Apply</p>
       </div>
     </div>
-    <div class="top-actions">
+    <div id="topActions" class="top-actions hidden">
+      <span id="userBadge" class="user-pill"></span>
       <span id="runBadge" class="badge badge-idle">Idle</span>
       <button id="loginBrowserBtn" class="btn btn-secondary" title="Open Chromium to sign in to LinkedIn, Naukri, NaukriGulf & Indeed once">
         Open Login Browser
@@ -29,11 +30,40 @@
       <button id="fullAutoBtn" class="btn btn-primary" title="Discover, score, tailor PDFs, and auto-submit supported applications">
         Run Full Auto
       </button>
+      <button id="logoutBtn" type="button" class="btn btn-secondary btn-sm">Logout</button>
     </div>
   </header>
 
   <main class="container">
     <div id="envNotice" class="detail-box hidden" style="margin-bottom:1rem;border:1px solid rgba(245,158,11,0.5);color:#fde68a;"></div>
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- LOGIN / REGISTER VIEW -->
+    <section id="authScreen" class="auth-wrap hidden">
+      <div class="card auth-card">
+        <div class="auth-tabs">
+          <button type="button" id="showLoginTabBtn" class="tab-btn active">Sign In</button>
+          <button type="button" id="showRegisterTabBtn" class="tab-btn">Create Account</button>
+        </div>
+        <h2>Job AI Workspace</h2>
+        <p class="hint">Sign in once to keep your master PDF resume, preferences, tailored PDFs, and applied jobs saved across refreshes.</p>
+
+        <form id="loginForm" class="auth-form">
+          <label>Email <input name="email" type="email" required autocomplete="email" placeholder="you@example.com" /></label>
+          <label>Password <input name="password" type="password" required autocomplete="current-password" placeholder="Enter your password" /></label>
+          <button type="submit" class="btn btn-primary">Sign In</button>
+        </form>
+
+        <form id="registerForm" class="auth-form hidden">
+          <label>Full Name <input name="full_name" required autocomplete="name" placeholder="e.g. Mohammed Rashil" /></label>
+          <label>Email <input name="email" type="email" required autocomplete="email" placeholder="you@example.com" /></label>
+          <label>Password <input name="password" type="password" required minlength="4" autocomplete="new-password" placeholder="At least 4 characters" /></label>
+          <button type="submit" class="btn btn-primary">Create Account &amp; Continue</button>
+        </form>
+      </div>
+    </section>
+
+    <div id="dashboardContent" class="hidden">
     <section class="stats-grid" id="statsGrid">
       <div class="stat-card"><span class="stat-label">Total Jobs</span><strong id="statTotal">0</strong></div>
       <div class="stat-card"><span class="stat-label">Matched</span><strong id="statMatched">0</strong></div>
@@ -41,8 +71,6 @@
       <div class="stat-card stat-success"><span class="stat-label">Applied</span><strong id="statApplied">0</strong></div>
       <div class="stat-card stat-warn"><span class="stat-label">Needs Manual Action</span><strong id="statManual">0</strong></div>
     </section>
-
-    <div id="toast" class="toast hidden"></div>
 
     <nav class="tabs">
       <button class="tab-btn active" data-tab="jobsTab">Jobs &amp; Applications</button>
@@ -360,6 +388,7 @@
         </table>
       </div>
     </section>
+    </div>
   </main>
 
   <!-- JOB COVER LETTER MODAL -->

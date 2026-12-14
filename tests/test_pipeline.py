@@ -270,6 +270,12 @@ def test_pipeline_end_to_end_mocked(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert Path(saved_jobs[0].tailored_resume_path).exists()
 
 
+def _register_user(client: TestClient, email: str = "alex@example.com", password: str = "pass123", full_name: str = "Alex Rivera") -> int:
+    resp = client.post("/api/auth/register", json={"email": email, "password": password, "full_name": full_name})
+    assert resp.status_code == 200
+    return int(resp.json()["data"]["user"]["id"])
+
+
 def test_fastapi_routes_upload_and_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     test_db = Database(tmp_path / "api.db")
     monkeypatch.setattr("app.main.db", test_db)
@@ -284,6 +290,7 @@ def test_fastapi_routes_upload_and_profile(tmp_path: Path, monkeypatch: pytest.M
 
     client = TestClient(app)
     assert client.get("/api/health").json() == {"status": "ok"}
+    _register_user(client)
 
     with patch("app.main.GeminiService.parse_resume", return_value=_sample_resume()):
         with pdf_file.open("rb") as fh:
@@ -365,6 +372,7 @@ def test_manual_job_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     from app.main import app
 
     client = TestClient(app)
+    _register_user(client)
     resp = client.post(
         "/api/jobs/manual",
         json={
@@ -417,6 +425,7 @@ def test_cover_letter_generator_and_pdf_routes(tmp_path: Path, monkeypatch: pyte
     from app.main import app
 
     client = TestClient(app)
+    _register_user(client)
     mock_cl = GeneratedCoverLetter(
         subject="Application for AI Developer — Alex Rivera",
         cover_letter="Dear Hiring Team,\n\nI am excited to apply for the AI Developer role at DubaiAI.\n\nSincerely,\nAlex Rivera",
@@ -484,6 +493,7 @@ def test_ats_gap_analysis_and_build_pdf(tmp_path: Path, monkeypatch: pytest.Monk
     from app.main import app
 
     client = TestClient(app)
+    _register_user(client)
 
     mock_analysis = AtsGapAnalysis(
         current_ats_score=65,
@@ -550,6 +560,7 @@ def test_applied_jobs_preserved_on_delete_and_deduplicated(tmp_path: Path, monke
     from app.main import app
 
     client = TestClient(app)
+    _register_user(client)
     test_db.upsert_jobs([
         JobRecord(
             external_id="app-1",
@@ -625,6 +636,7 @@ def test_vercel_entrypoint_and_env_endpoint(monkeypatch: pytest.MonkeyPatch) -> 
     assert "persistent_db" in env_data
     assert env_data["db_backend"] in ("sqlite", "postgres", "supabase")
 
+    _register_user(client, email="verceluser@example.com")
     monkeypatch.setattr("app.main.IS_VERCEL", True)
     monkeypatch.setattr("app.services.portals.IS_VERCEL", True)
     login_resp = client.post("/api/browser/login")
@@ -660,9 +672,9 @@ def test_supabase_rest_backend_fallback_and_crud(tmp_path: Path) -> None:
     assert fallback_db.is_supabase is False
     assert "supabase_schema.sql" in fallback_db.db_error
 
-    # 2. In-memory mock PostgREST server for profile, jobs, and runs
-    store: dict[str, list[dict]] = {"profile": [], "jobs": [], "runs": []}
-    counters = {"jobs": 0, "runs": 0}
+    # 2. In-memory mock PostgREST server for users, profile, jobs, and runs
+    store: dict[str, list[dict]] = {"users": [], "profile": [], "jobs": [], "runs": []}
+    counters = {"users": 0, "jobs": 0, "runs": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         table = request.url.path.rsplit("/", 1)[-1]
@@ -702,7 +714,7 @@ def test_supabase_rest_backend_fallback_and_crud(tmp_path: Path) -> None:
             created: list[dict] = []
             for item in items:
                 if table == "profile":
-                    rows[:] = [r for r in rows if r.get("id") != item.get("id")]
+                    rows[:] = [r for r in rows if r.get("user_id") != item.get("user_id")]
                     rows.append(dict(item))
                     created.append(dict(item))
                 else:
@@ -782,3 +794,70 @@ def test_supabase_rest_backend_fallback_and_crud(tmp_path: Path) -> None:
     assert runs[0]["status"] == "stopped"
     assert runs[0]["logs"] == ["step 1"]
     assert sb_db.clear_runs() == 1
+
+
+def test_multi_user_auth_isolation_and_legacy_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    from app.auth import hash_password
+
+    # Verify legacy single-user SQLite DB migrates cleanly to user_id=1
+    legacy_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_path)
+    conn.execute("CREATE TABLE profile (id INTEGER PRIMARY KEY CHECK (id = 1), data_json TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    conn.execute(
+        "INSERT INTO profile (id, data_json, updated_at) VALUES (1, ?, ?)",
+        (CandidateProfile(full_name="Legacy Owner", master_resume_text="Python SQL Legacy Resume").model_dump_json(), "2026-01-01"),
+    )
+    conn.execute(
+        "CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, external_id TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, company TEXT NOT NULL, location TEXT DEFAULT '', remote INTEGER DEFAULT 1, url TEXT NOT NULL, apply_url TEXT NOT NULL, description TEXT DEFAULT '', tags_json TEXT DEFAULT '[]', published_at TEXT DEFAULT '', match_score INTEGER DEFAULT 0, match_reason TEXT DEFAULT '', matched_skills_json TEXT DEFAULT '[]', missing_skills_json TEXT DEFAULT '[]', status TEXT DEFAULT 'discovered', tailored_resume_path TEXT DEFAULT '', tailored_summary TEXT DEFAULT '', cover_letter TEXT DEFAULT '', application_notes TEXT DEFAULT '', screenshot_path TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(source, external_id))"
+    )
+    conn.execute(
+        "CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT DEFAULT '', status TEXT NOT NULL, fetched_count INTEGER DEFAULT 0, matched_count INTEGER DEFAULT 0, tailored_count INTEGER DEFAULT 0, applied_count INTEGER DEFAULT 0, manual_action_count INTEGER DEFAULT 0, logs_json TEXT DEFAULT '[]', error TEXT DEFAULT '')"
+    )
+    conn.commit()
+    conn.close()
+
+    test_db = Database(legacy_path)
+    assert "Legacy Resume" in test_db.get_profile(user_id=1).master_resume_text
+
+    monkeypatch.setattr("app.main.db", test_db)
+    monkeypatch.setattr("app.main.UPLOADS_DIR", tmp_path / "uploads")
+    (tmp_path / "uploads").mkdir(parents=True, exist_ok=True)
+    from app.main import app
+
+    # Unauthenticated access is blocked cleanly
+    anon_client = TestClient(app)
+    assert anon_client.get("/api/auth/me").json()["authenticated"] is False
+    assert anon_client.get("/api/profile").status_code == 401
+    assert anon_client.get("/api/jobs").status_code == 401
+
+    # Register Friend 1 (id=1 inherits legacy DB) & Friend 2 (isolated workspace)
+    c1 = TestClient(app)
+    uid1 = _register_user(c1, email="owner@example.com", password="pw11", full_name="Rashil")
+    assert uid1 == 1
+    assert "Legacy Resume" in c1.get("/api/profile").json()["master_resume_text"]
+
+    c2 = TestClient(app)
+    uid2 = _register_user(c2, email="friend@example.com", password="pw22", full_name="Friend Two")
+    assert uid2 == 2
+    assert c2.get("/api/profile").json()["master_resume_text"] == ""
+    assert c2.get("/api/jobs").json() == []
+
+    # Friend 1 adds a job; Friend 2 cannot see or mark it applied
+    r_add = c1.post(
+        "/api/jobs/manual",
+        json={"title": "AI Engineer", "company": "AlphaCo", "url": "https://alpha.example/1", "auto_tailor": False},
+    )
+    assert r_add.status_code == 200
+    job1_id = c1.get("/api/jobs").json()[0]["id"]
+    assert c2.get("/api/jobs").json() == []
+    assert c2.post(f"/api/jobs/{job1_id}/mark-applied").status_code == 404
+
+    # Sign out Friend 1 -> blocked, then sign back in -> persisted resume & jobs remain
+    assert c1.post("/api/auth/logout").status_code == 200
+    assert c1.get("/api/profile").status_code == 401
+    login_res = c1.post("/api/auth/login", json={"email": "owner@example.com", "password": "pw11"})
+    assert login_res.status_code == 200
+    assert len(c1.get("/api/jobs").json()) == 1
+    assert "Legacy Resume" in c1.get("/api/profile").json()["master_resume_text"]
+    assert hash_password("pw11").startswith("pbkdf2_sha256$")
