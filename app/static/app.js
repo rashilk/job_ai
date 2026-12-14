@@ -93,15 +93,27 @@ async function loadProfile() {
   });
 
   const statusEl = document.getElementById("resumeStatus");
+  const profileTabBtn = document.getElementById("profileTabBtn");
+  const uploadBtn = document.getElementById("uploadResumeBtn");
+  const hasResume = !!(p.structured_resume || p.master_resume_text);
+  if (profileTabBtn) {
+    profileTabBtn.textContent = hasResume ? "Master PDF ✓ & Profile" : "Master PDF & Profile";
+  }
+  if (uploadBtn) {
+    uploadBtn.textContent = hasResume ? "Replace Master PDF" : "Upload & Parse PDF";
+  }
   if (p.structured_resume) {
     const r = p.structured_resume;
     statusEl.textContent =
+      `✅ Master Resume Saved (${(p.master_resume_text || "").length} chars) — no need to re-upload on refresh.\n` +
       `Parsed Candidate: ${r.full_name || "Unknown"}\n` +
       `Skills (${(r.skills || []).length}): ${(r.skills || []).join(", ")}\n` +
       `Experience Roles: ${(r.experience || []).map((e) => `${e.title} @ ${e.company}`).join(" | ")}\n\n` +
       `Extracted Raw Text Preview:\n${(p.master_resume_text || "").slice(0, 900)}`;
   } else if (p.master_resume_text) {
-    statusEl.textContent = `PDF uploaded (${p.master_resume_text.length} chars). Add Gemini key and re-upload or run to parse.\n\n${p.master_resume_text.slice(0, 900)}`;
+    statusEl.textContent =
+      `✅ Master Resume Saved (${p.master_resume_text.length} chars) — add Gemini key and re-upload or run to parse.\n\n` +
+      p.master_resume_text.slice(0, 900);
   } else {
     statusEl.textContent = "No master PDF resume uploaded yet.";
   }
@@ -276,7 +288,13 @@ function renderJobs() {
   const filtered = getFilteredJobs();
 
   if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty">No matching jobs in this view.</td></tr>`;
+    const hasResume = !!(state.profile && (state.profile.master_resume_text || state.profile.structured_resume));
+    const emptyMsg = state.jobs.length
+      ? "No matching jobs in this view."
+      : hasResume
+        ? 'Master resume is saved and ready. Click "Dry Run" or "Run Full Auto" to discover matching jobs.'
+        : 'No jobs yet. Upload your PDF resume in "Master PDF & Profile", then click "Run Full Auto".';
+    tbody.innerHTML = `<tr><td colspan="6" class="empty">${emptyMsg}</td></tr>`;
     updateSelectionControls();
     return;
   }
@@ -757,8 +775,8 @@ async function loadEnvironmentNotice() {
           ? "Connected to persistent Supabase database."
           : "Connected to persistent Postgres database."
         : env.db_error
-          ? `Database connection issue (${env.db_error}) — using temporary /tmp SQLite.`
-          : "Using temporary /tmp SQLite on Vercel — add SUPABASE_URL + SUPABASE_KEY (or DATABASE_URL) + GEMINI_API_KEY in Vercel Environment Variables so your resume & applied jobs persist across deployments.";
+          ? `Database connection issue (${env.db_error}) — using temporary /tmp SQLite (resets on refresh).`
+          : "Using temporary /tmp SQLite on Vercel — uploaded resumes & jobs reset on refresh until you add SUPABASE_URL + SUPABASE_KEY + GEMINI_API_KEY in Vercel Settings -> Environment Variables and Redeploy.";
       box.textContent = `Vercel Serverless Mode: Job Finder, ATS Gap & Builder, and Cover Letter Generator are active. ${dbMsg} Desktop browser auto-apply & Open Login Browser require running locally (.\\run.ps1).`;
       box.classList.remove("hidden");
       const loginBtn = document.getElementById("loginBrowserBtn");
@@ -959,6 +977,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
 
   await Promise.all([loadEnvironmentNotice(), loadProfile(), loadStats(), loadJobs(), loadAppliedJobs()]);
+  renderJobs();
   const latest = await loadRuns();
   if (latest && latest.status === "running") startPolling();
 });
