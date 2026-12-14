@@ -627,9 +627,10 @@ def test_applied_jobs_preserved_on_delete_and_deduplicated(tmp_path: Path, monke
     assert test_db.is_already_applied(dup_same_title) is True
 
 
-def test_vercel_entrypoint_and_env_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vercel_entrypoint_and_env_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from api.index import app as vercel_app
 
+    monkeypatch.setattr("app.main.db", Database(tmp_path / "vercel_test.db"))
     client = TestClient(vercel_app)
     env_data = client.get("/api/env").json()
     assert "vercel" in env_data
