@@ -13,6 +13,8 @@ from app.services.sources import detect_ats_platform
 
 if TYPE_CHECKING:
     from playwright.async_api import Page
+else:
+    Page = Any
 
 
 @dataclass

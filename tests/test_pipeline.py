@@ -630,3 +630,10 @@ def test_vercel_entrypoint_and_env_endpoint(monkeypatch: pytest.MonkeyPatch) -> 
     login_resp = client.post("/api/browser/login")
     assert login_resp.status_code == 400
     assert "locally" in login_resp.json()["detail"].lower()
+
+    import typing
+    import app.main as main_mod
+    for route in main_mod.app.routes:
+        endpoint = getattr(route, "endpoint", None)
+        if endpoint is not None:
+            typing.get_type_hints(endpoint)

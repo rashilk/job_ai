@@ -16,6 +16,10 @@ from app.models import CandidateProfile, JobRecord
 
 if TYPE_CHECKING:
     from playwright.async_api import BrowserContext, Page, Playwright
+else:
+    BrowserContext = Any
+    Page = Any
+    Playwright = Any
 
 _BROWSER_LOCK = asyncio.Lock()
 _login_playwright: Any = None

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
@@ -48,6 +48,11 @@ _active_run_task: Optional[asyncio.Task[None]] = None
 @app.get("/", response_class=HTMLResponse)
 async def index() -> HTMLResponse:
     index_file = STATIC_DIR / "index.html"
+    if not index_file.exists():
+        return HTMLResponse(
+            "<h1>Job AI</h1><p>Static UI files not bundled at app/static/index.html.</p>",
+            status_code=500,
+        )
     return HTMLResponse(index_file.read_text(encoding="utf-8"))
 
 
