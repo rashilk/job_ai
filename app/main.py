@@ -1,0 +1,539 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Optional
+
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.config import BASE_DIR, SCREENSHOTS_DIR, TAILORED_DIR, UPLOADS_DIR, get_gemini_api_key
+from app.database import Database
+from app.models import (
+    ApiResponse,
+    ApplySingleRequest,
+    AtsAnalyzeRequest,
+    AtsBuildPdfRequest,
+    CandidateProfile,
+    CoverLetterPdfRequest,
+    CoverLetterRequest,
+    CoverLetterSaveRequest,
+    DeleteJobsRequest,
+    JobCoverLetterOptions,
+    JobRecord,
+    ManualJobRequest,
+    RunRequest,
+)
+from app.services.applier import apply_to_job
+from app.services.gemini_service import GeminiService
+from app.services.pdf_parser import extract_text_from_pdf
+from app.services.pipeline import run_full_pipeline, tailor_single_job
+from app.services.portals import close_login_browser, launch_login_browser
+from app.services.resume_pdf import render_cover_letter_pdf, render_resume_pdf
+
+STATIC_DIR = BASE_DIR / "app" / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="Job AI — Automated Job Finder, Tailoring & Apply")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+db = Database()
+db.stop_stale_runs()
+_active_run_lock = asyncio.Lock()
+_cancel_event = asyncio.Event()
+_active_run_task: Optional[asyncio.Task[None]] = None
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index() -> HTMLResponse:
+    index_file = STATIC_DIR / "index.html"
+    return HTMLResponse(index_file.read_text(encoding="utf-8"))
+
+
+@app.get("/api/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/profile")
+async def get_profile() -> CandidateProfile:
+    profile = db.get_profile()
+    # Mask API key slightly? Keep full in DB, return masked indicator + keep blank or masked in UI if desired.
+    # For local single-user app, returning a masked placeholder while letting user overwrite is safest.
+    safe_copy = profile.model_copy(deep=True)
+    if safe_copy.gemini_api_key:
+        safe_copy.gemini_api_key = "__CONFIGURED__"
+    if safe_copy.serpapi_api_key:
+        safe_copy.serpapi_api_key = "__CONFIGURED__"
+    if safe_copy.jsearch_api_key:
+        safe_copy.jsearch_api_key = "__CONFIGURED__"
+    return safe_copy
+
+
+@app.put("/api/profile")
+async def update_profile(incoming: CandidateProfile) -> ApiResponse:
+    existing = db.get_profile()
+    if incoming.gemini_api_key == "__CONFIGURED__":
+        incoming.gemini_api_key = existing.gemini_api_key
+    if incoming.serpapi_api_key == "__CONFIGURED__":
+        incoming.serpapi_api_key = existing.serpapi_api_key
+    if incoming.jsearch_api_key == "__CONFIGURED__":
+        incoming.jsearch_api_key = existing.jsearch_api_key
+    # Preserve uploaded resume fields unless explicitly cleared
+    if not incoming.master_resume_text and existing.master_resume_text:
+        incoming.master_resume_text = existing.master_resume_text
+    if not incoming.master_resume_path and existing.master_resume_path:
+        incoming.master_resume_path = existing.master_resume_path
+    if incoming.structured_resume is None and existing.structured_resume is not None:
+        incoming.structured_resume = existing.structured_resume
+
+    db.save_profile(incoming)
+    return ApiResponse(ok=True, message="Profile and preferences saved.")
+
+
+@app.post("/api/resume/upload")
+async def upload_resume(file: UploadFile = File(...)) -> ApiResponse:
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Please upload a PDF file (.pdf).")
+
+    dest = UPLOADS_DIR / "master_resume.pdf"
+    content = await file.read()
+    dest.write_bytes(content)
+
+    raw_text = extract_text_from_pdf(dest)
+    if not raw_text:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not extract readable text from this PDF. Make sure it is not a scanned image-only PDF.",
+        )
+
+    profile = db.get_profile()
+    profile.master_resume_path = str(dest)
+    profile.master_resume_text = raw_text
+
+    parsed_ok = False
+    parse_note = "Uploaded PDF and extracted text."
+    try:
+        gemini = GeminiService(api_key=profile.gemini_api_key, model=profile.gemini_model)
+        parsed = await asyncio.to_thread(gemini.parse_resume, raw_text)
+        profile.structured_resume = parsed
+        profile.full_name = profile.full_name or parsed.full_name
+        profile.email = profile.email or parsed.email
+        profile.phone = profile.phone or parsed.phone
+        profile.linkedin_url = profile.linkedin_url or parsed.linkedin_url
+        profile.github_url = profile.github_url or parsed.github_url
+        profile.portfolio_url = profile.portfolio_url or parsed.portfolio_url
+        parsed_ok = True
+        parse_note = f"Uploaded PDF and parsed resume via Gemini ({len(parsed.skills)} skills, {len(parsed.experience)} roles)."
+    except Exception as exc:
+        parse_note = f"PDF uploaded & text extracted, but Gemini parsing skipped/failed: {exc}"
+
+    db.save_profile(profile)
+    return ApiResponse(
+        ok=True,
+        message=parse_note,
+        data={
+            "parsed": parsed_ok,
+            "text_length": len(raw_text),
+            "structured_resume": profile.structured_resume.model_dump() if profile.structured_resume else None,
+        },
+    )
+
+
+@app.get("/api/stats")
+async def get_stats() -> dict[str, int]:
+    return db.get_stats()
+
+
+@app.get("/api/jobs")
+async def list_jobs(status: Optional[str] = "all", limit: int = 200):
+    return db.list_jobs(status=status, limit=limit)
+
+
+@app.post("/api/jobs/delete-bulk")
+async def delete_jobs_bulk(req: DeleteJobsRequest) -> ApiResponse:
+    deleted = db.delete_jobs(req.job_ids)
+    return ApiResponse(
+        ok=True,
+        message=f"Deleted {deleted} non-applied selected job(s). Applied jobs are preserved.",
+        data={"deleted": deleted},
+    )
+
+
+@app.delete("/api/jobs")
+async def delete_all_jobs() -> ApiResponse:
+    deleted = db.delete_all_jobs()
+    return ApiResponse(
+        ok=True,
+        message=f"Deleted {deleted} non-applied job(s). Applied jobs were preserved.",
+        data={"deleted": deleted},
+    )
+
+
+@app.post("/api/jobs/manual")
+async def add_manual_job(req: ManualJobRequest) -> ApiResponse:
+    import hashlib
+
+    ext_id = hashlib.sha1(req.url.strip().encode("utf-8")).hexdigest()[:24]
+    job = JobRecord(
+        external_id=ext_id,
+        source=req.source.strip() or "naukrigulf",
+        title=req.title.strip(),
+        company=req.company.strip(),
+        location=req.location.strip() or "UAE",
+        remote="remote" in (req.location + " " + req.title).lower(),
+        url=req.url.strip(),
+        apply_url=req.url.strip(),
+        description=req.description.strip() or f"{req.title} at {req.company} ({req.location})",
+    )
+    db.upsert_jobs([job])
+    saved = next((j for j in db.list_jobs(limit=50) if j.external_id == ext_id and j.source == job.source), None)
+    if saved and req.auto_tailor:
+        profile = db.get_profile()
+        if profile.master_resume_text and (profile.gemini_api_key or get_gemini_api_key()):
+            gemini = GeminiService(api_key=profile.gemini_api_key, model=profile.gemini_model)
+            try:
+                match = await asyncio.to_thread(gemini.score_job, profile, saved)
+                db.update_job(
+                    saved.id,  # type: ignore[arg-type]
+                    match_score=match.match_score,
+                    match_reason=match.match_reason,
+                    matched_skills=match.matched_skills,
+                    missing_skills=match.missing_skills,
+                    status="matched",
+                )
+                saved = await tailor_single_job(db, profile, db.get_job(saved.id) or saved, gemini)
+            except Exception as exc:
+                return ApiResponse(ok=True, message=f"Job saved, but Gemini tailor warning: {exc}", data=saved.model_dump())
+    return ApiResponse(ok=True, message="Job added and tailored.", data=saved.model_dump() if saved else None)
+
+
+@app.post("/api/jobs/{job_id}/tailor")
+async def tailor_job_endpoint(job_id: int) -> ApiResponse:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    profile = db.get_profile()
+    if not profile.master_resume_text:
+        raise HTTPException(status_code=400, detail="Upload a master PDF resume first.")
+
+    gemini = GeminiService(api_key=profile.gemini_api_key, model=profile.gemini_model)
+    try:
+        updated = await tailor_single_job(db, profile, job, gemini)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Tailoring failed: {exc}")
+    return ApiResponse(ok=True, message="Tailored PDF generated.", data=updated.model_dump())
+
+
+@app.post("/api/jobs/{job_id}/apply")
+async def apply_job_endpoint(job_id: int, req: ApplySingleRequest) -> ApiResponse:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    profile = db.get_profile()
+    if not profile.master_resume_text:
+        raise HTTPException(status_code=400, detail="Upload a master PDF resume first.")
+
+    gemini = GeminiService(api_key=profile.gemini_api_key, model=profile.gemini_model)
+    try:
+        if not job.tailored_resume_path or not Path(job.tailored_resume_path).exists():
+            job = await tailor_single_job(db, profile, job, gemini)
+        result = await apply_to_job(profile, job, Path(job.tailored_resume_path), gemini, dry_run=req.dry_run)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Apply failed: {exc}")
+    updated = db.update_job(
+        job_id,
+        status=result.status,
+        application_notes=result.notes,
+        screenshot_path=result.screenshot_path,
+    )
+    return ApiResponse(ok=True, message=result.notes, data=updated.model_dump() if updated else None)
+
+
+@app.post("/api/jobs/{job_id}/mark-applied")
+async def mark_job_applied(job_id: int) -> ApiResponse:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    updated = db.update_job(job_id, status="applied", application_notes="Marked as applied manually by user.")
+    return ApiResponse(ok=True, message="Marked as applied.", data=updated.model_dump() if updated else None)
+
+
+@app.get("/api/jobs/{job_id}/resume-pdf")
+async def download_tailored_pdf(job_id: int) -> FileResponse:
+    job = db.get_job(job_id)
+    if not job or not job.tailored_resume_path:
+        raise HTTPException(status_code=404, detail="Tailored resume not generated yet.")
+    pdf_path = Path(job.tailored_resume_path)
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail="Tailored PDF file missing on disk.")
+    return FileResponse(str(pdf_path), media_type="application/pdf", filename=pdf_path.name)
+
+
+@app.post("/api/jobs/{job_id}/cover-letter")
+async def generate_job_cover_letter(job_id: int, req: Optional[JobCoverLetterOptions] = None) -> ApiResponse:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    profile = db.get_profile()
+    if not profile.master_resume_text:
+        raise HTTPException(status_code=400, detail="Upload a master PDF resume first.")
+
+    opts = req or JobCoverLetterOptions()
+    gemini = GeminiService(api_key=profile.gemini_api_key, model=profile.gemini_model)
+    try:
+        generated = await asyncio.to_thread(
+            gemini.generate_cover_letter,
+            profile,
+            job.title,
+            job.company,
+            job.location,
+            job.description,
+            opts.tone,
+            opts.extra_notes,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Cover letter generation failed: {exc}")
+
+    updated = db.update_job(job_id, cover_letter=generated.cover_letter)
+    return ApiResponse(
+        ok=True,
+        message="Cover letter generated from job description.",
+        data={
+            "job": updated.model_dump() if updated else None,
+            "subject": generated.subject,
+            "cover_letter": generated.cover_letter,
+            "key_highlights": generated.key_highlights,
+        },
+    )
+
+
+@app.put("/api/jobs/{job_id}/cover-letter")
+async def save_job_cover_letter(job_id: int, req: CoverLetterSaveRequest) -> ApiResponse:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    updated = db.update_job(job_id, cover_letter=req.cover_letter.strip())
+    return ApiResponse(ok=True, message="Cover letter saved.", data=updated.model_dump() if updated else None)
+
+
+@app.get("/api/jobs/{job_id}/cover-letter-pdf")
+async def download_job_cover_letter_pdf(job_id: int) -> FileResponse:
+    job = db.get_job(job_id)
+    if not job or not job.cover_letter:
+        raise HTTPException(status_code=404, detail="Cover letter not generated yet for this job.")
+    profile = db.get_profile()
+    pdf_path = TAILORED_DIR / f"cover_letter_{job.id}.pdf"
+    await asyncio.to_thread(render_cover_letter_pdf, profile, job.cover_letter, job.title, job.company, pdf_path)
+    return FileResponse(str(pdf_path), media_type="application/pdf", filename=pdf_path.name)
+
+
+@app.post("/api/cover-letter/generate")
+async def generate_standalone_cover_letter(req: CoverLetterRequest) -> ApiResponse:
+    if not req.description.strip():
+        raise HTTPException(status_code=400, detail="Paste a Job Description first.")
+    profile = db.get_profile()
+    if not profile.master_resume_text:
+        raise HTTPException(status_code=400, detail="Upload your master PDF resume first.")
+
+    gemini = GeminiService(api_key=profile.gemini_api_key, model=profile.gemini_model)
+    try:
+        generated = await asyncio.to_thread(
+            gemini.generate_cover_letter,
+            profile,
+            req.title.strip(),
+            req.company.strip(),
+            req.location.strip(),
+            req.description.strip(),
+            req.tone.strip() or "professional",
+            req.extra_notes.strip(),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Cover letter generation failed: {exc}")
+
+    return ApiResponse(
+        ok=True,
+        message="Cover letter generated.",
+        data=generated.model_dump(),
+    )
+
+
+@app.post("/api/cover-letter/pdf")
+async def export_standalone_cover_letter_pdf(req: CoverLetterPdfRequest) -> FileResponse:
+    if not req.cover_letter.strip():
+        raise HTTPException(status_code=400, detail="Cover letter text is empty.")
+    profile = db.get_profile()
+    pdf_path = TAILORED_DIR / "cover_letter_custom.pdf"
+    await asyncio.to_thread(
+        render_cover_letter_pdf,
+        profile,
+        req.cover_letter.strip(),
+        req.title.strip() or "Target Role",
+        req.company.strip(),
+        pdf_path,
+    )
+    return FileResponse(str(pdf_path), media_type="application/pdf", filename="cover_letter.pdf")
+
+
+@app.post("/api/ats/analyze")
+async def analyze_ats_gaps_endpoint(req: AtsAnalyzeRequest) -> ApiResponse:
+    if not req.description.strip():
+        raise HTTPException(status_code=400, detail="Paste a Job Description first.")
+    profile = db.get_profile()
+    if not profile.master_resume_text:
+        raise HTTPException(status_code=400, detail="Upload your master PDF resume first.")
+
+    gemini = GeminiService(api_key=profile.gemini_api_key, model=profile.gemini_model)
+    try:
+        analysis = await asyncio.to_thread(
+            gemini.analyze_ats_gaps,
+            profile,
+            req.title.strip(),
+            req.company.strip(),
+            req.description.strip(),
+        )
+    except Exception as exc:
+        print(f"[ATS ANALYZE ERROR] {exc}", flush=True)
+        code = 503 if GeminiService._is_transient_error(exc) else 500
+        raise HTTPException(status_code=code, detail=f"ATS gap analysis failed: {exc}")
+
+    return ApiResponse(ok=True, message="ATS gap analysis complete.", data=analysis.model_dump())
+
+
+@app.post("/api/ats/build-pdf")
+async def build_ats_resume_endpoint(req: AtsBuildPdfRequest) -> ApiResponse:
+    import re
+
+    if not req.description.strip():
+        raise HTTPException(status_code=400, detail="Paste a Job Description first.")
+    profile = db.get_profile()
+    if not profile.master_resume_text:
+        raise HTTPException(status_code=400, detail="Upload your master PDF resume first.")
+
+    gemini = GeminiService(api_key=profile.gemini_api_key, model=profile.gemini_model)
+    try:
+        built = await asyncio.to_thread(
+            gemini.build_ats_resume_with_points,
+            profile,
+            req.title.strip(),
+            req.company.strip(),
+            req.description.strip(),
+            [s.strip() for s in req.approved_skills if s.strip()],
+            [b.strip() for b in req.approved_bullets if b.strip()],
+            req.extra_notes.strip(),
+        )
+        slug_co = re.sub(r"[^a-zA-Z0-9_-]+", "_", req.company or "custom").strip("_")[:30] or "custom"
+        slug_role = re.sub(r"[^a-zA-Z0-9_-]+", "_", req.title or "ats").strip("_")[:30] or "ats"
+        prefix = f"ats_{req.job_id}" if req.job_id else "ats_custom"
+        filename = f"{prefix}_{slug_co}_{slug_role}.pdf"
+        pdf_path = TAILORED_DIR / filename
+        await asyncio.to_thread(render_resume_pdf, built.ats_resume, pdf_path)
+
+        if req.job_id:
+            existing_job = db.get_job(req.job_id)
+            if existing_job:
+                db.update_job(
+                    req.job_id,
+                    tailored_resume_path=str(pdf_path),
+                    match_score=built.final_ats_score,
+                    tailored_summary="; ".join(built.changes_made[:3]),
+                    status="tailored" if existing_job.status in ("discovered", "matched", "tailored", "filtered_out") else existing_job.status,
+                )
+    except Exception as exc:
+        print(f"[ATS BUILD ERROR] {exc}", flush=True)
+        code = 503 if GeminiService._is_transient_error(exc) else 500
+        raise HTTPException(status_code=code, detail=f"ATS resume build failed: {exc}")
+
+    return ApiResponse(
+        ok=True,
+        message=f"ATS Resume PDF built (Updated ATS Score: {built.final_ats_score}%).",
+        data={
+            "final_ats_score": built.final_ats_score,
+            "changes_made": built.changes_made,
+            "ats_resume": built.ats_resume.model_dump(),
+            "pdf_url": f"/api/ats/pdf/{filename}",
+            "filename": filename,
+        },
+    )
+
+
+@app.get("/api/ats/pdf/{filename}")
+async def download_ats_pdf(filename: str) -> FileResponse:
+    safe_name = Path(filename).name
+    pdf_path = TAILORED_DIR / safe_name
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail="ATS PDF not found.")
+    return FileResponse(str(pdf_path), media_type="application/pdf", filename=safe_name)
+
+
+@app.get("/api/jobs/{job_id}/screenshot")
+async def view_screenshot(job_id: int) -> FileResponse:
+    job = db.get_job(job_id)
+    if not job or not job.screenshot_path:
+        raise HTTPException(status_code=404, detail="No screenshot captured for this job.")
+    shot_path = Path(job.screenshot_path)
+    if not shot_path.exists():
+        raise HTTPException(status_code=404, detail="Screenshot file missing.")
+    return FileResponse(str(shot_path), media_type="image/png")
+
+
+async def _background_run(req: RunRequest) -> None:
+    async with _active_run_lock:
+        await run_full_pipeline(
+            db,
+            auto_apply_override=req.auto_apply,
+            max_applications_override=req.max_applications,
+            min_match_score_override=req.min_match_score,
+            dry_run=req.dry_run,
+            cancel_event=_cancel_event,
+        )
+
+
+@app.post("/api/runs")
+async def start_run(req: RunRequest) -> ApiResponse:
+    global _active_run_task
+    if _active_run_lock.locked() or (_active_run_task is not None and not _active_run_task.done()):
+        raise HTTPException(status_code=409, detail="A job run is already in progress.")
+    profile = db.get_profile()
+    if not profile.master_resume_text:
+        raise HTTPException(status_code=400, detail="Please upload your master PDF resume before running.")
+    if not (profile.gemini_api_key or get_gemini_api_key()):
+        raise HTTPException(
+            status_code=400,
+            detail="Gemini API key is missing. Go to 'Sources & Rules', paste your Gemini API key, and click 'Save Settings'.",
+        )
+    _cancel_event.clear()
+    _active_run_task = asyncio.create_task(_background_run(req))
+    return ApiResponse(ok=True, message="Pipeline run started.")
+
+
+@app.post("/api/runs/stop")
+async def stop_run() -> ApiResponse:
+    if not _active_run_lock.locked() and (_active_run_task is None or _active_run_task.done()):
+        return ApiResponse(ok=True, message="No active run is currently running.")
+    _cancel_event.set()
+    return ApiResponse(ok=True, message="Stop signal sent. Waiting for current step to finish cleanly...")
+
+
+@app.get("/api/runs")
+async def list_runs(limit: int = 10):
+    return db.list_runs(limit=limit)
+
+
+@app.delete("/api/runs")
+async def clear_runs() -> ApiResponse:
+    deleted = db.clear_runs()
+    return ApiResponse(ok=True, message=f"Cleared {deleted} completed/failed run log(s).", data={"deleted": deleted})
+
+
+@app.post("/api/browser/login")
+async def open_login_browser() -> ApiResponse:
+    msg = await launch_login_browser()
+    return ApiResponse(ok=True, message=msg)
+
+
+@app.post("/api/browser/close")
+async def close_login_browser_endpoint() -> ApiResponse:
+    await close_login_browser()
+    return ApiResponse(ok=True, message="Login browser closed.")

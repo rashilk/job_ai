@@ -1,0 +1,616 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.database import Database
+from app.models import (
+    CandidateProfile,
+    JobRecord,
+    ResumeEducation,
+    ResumeExperience,
+    StructuredResume,
+)
+from app.services.applier import ApplyResult
+from app.services.gemini_service import JobMatchResult, TailoredApplicationPackage
+from app.services.pdf_parser import extract_text_from_pdf
+from app.services.pipeline import run_full_pipeline
+from app.services.portals import detect_page_blocker
+from app.services.resume_pdf import render_resume_pdf
+from app.services.sources import detect_ats_platform, passes_prefilter
+
+
+def _sample_resume() -> StructuredResume:
+    return StructuredResume(
+        full_name="Alex Rivera",
+        headline="AI Developer & Data Analyst",
+        email="alex@example.com",
+        phone="+1-555-0100",
+        location="Remote",
+        linkedin_url="https://linkedin.com/in/alexrivera",
+        github_url="https://github.com/alexrivera",
+        summary="IT specialist and Python/SQL developer building analytics pipelines and LLM tools.",
+        skills=["Python", "SQL", "FastAPI", "Power BI", "IT Support", "Linux", "Active Directory"],
+        experience=[
+            ResumeExperience(
+                title="IT Support & Data Analyst",
+                company="CloudOps Inc",
+                location="Remote",
+                start_date="2023-01",
+                end_date="Present",
+                bullets=[
+                    "Automated Tier-2 IT support ticket triage using Python and REST APIs.",
+                    "Built SQL and Power BI dashboards reducing weekly reporting time by 40%.",
+                ],
+            )
+        ],
+        education=[
+            ResumeEducation(
+                degree="B.S. in Information Technology",
+                institution="State University",
+                year="2022",
+            )
+        ],
+        certifications=["CompTIA A+", "Google Data Analytics"],
+    )
+
+
+def test_pdf_render_and_extract_roundtrip(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "test_resume.pdf"
+    resume = _sample_resume()
+    render_resume_pdf(resume, pdf_path)
+
+    assert pdf_path.exists()
+    assert pdf_path.stat().st_size > 1000
+
+    extracted = extract_text_from_pdf(pdf_path)
+    assert "Alex Rivera" in extracted
+    assert "CloudOps Inc" in extracted
+    assert "Python" in extracted
+
+
+def test_database_upsert_deduplication(tmp_path: Path) -> None:
+    db = Database(tmp_path / "test.db")
+    j1 = JobRecord(
+        external_id="101",
+        source="remotive",
+        title="Data Analyst",
+        company="Acme",
+        location="Worldwide",
+        remote=True,
+        url="https://example.com/101",
+        apply_url="https://example.com/101",
+        description="SQL and Python role",
+    )
+    inserted, existing = db.upsert_jobs([j1])
+    assert inserted == 1
+    assert existing == 0
+
+    inserted2, existing2 = db.upsert_jobs([j1])
+    assert inserted2 == 0
+    assert existing2 == 1
+
+    jobs = db.list_jobs()
+    assert len(jobs) == 1
+    assert jobs[0].title == "Data Analyst"
+
+
+def test_prefilter_roles_and_exclusions() -> None:
+    profile = CandidateProfile(
+        target_roles=["IT", "Data Analyst", "IT Support", "AI Developer"],
+        target_locations=["Remote", "Worldwide"],
+        excluded_keywords=["clearance"],
+    )
+
+    good_job = JobRecord(
+        external_id="1",
+        source="remoteok",
+        title="Junior AI Developer",
+        company="OpenTech",
+        location="Remote",
+        remote=True,
+        url="https://example.com/1",
+        apply_url="https://example.com/1",
+        description="Build LLM agents in Python",
+        tags=["python", "ai"],
+    )
+    ok, _ = passes_prefilter(good_job, profile)
+    assert ok is True
+
+    excluded_job = JobRecord(
+        external_id="2",
+        source="greenhouse",
+        title="IT Support Engineer",
+        company="GovCorp",
+        location="Remote",
+        remote=True,
+        url="https://example.com/2",
+        apply_url="https://example.com/2",
+        description="Requires active TS/SCI clearance",
+    )
+    ok2, reason2 = passes_prefilter(excluded_job, profile)
+    assert ok2 is False
+    assert "Excluded keyword" in reason2
+
+    unrelated_job = JobRecord(
+        external_id="3",
+        source="remotive",
+        title="Brand Marketing Manager",
+        company="ShopCo",
+        location="Worldwide",
+        remote=True,
+        url="https://example.com/3",
+        apply_url="https://example.com/3",
+        description="Manage social media ad spend",
+        tags=["marketing"],
+    )
+    ok3, _ = passes_prefilter(unrelated_job, profile)
+    assert ok3 is False
+
+
+def test_india_uae_location_and_portal_detection() -> None:
+    profile = CandidateProfile(
+        target_roles=["IT", "Data Analyst", "IT Support", "AI Developer"],
+        target_locations=["India", "UAE"],
+    )
+
+    blr_job = JobRecord(
+        external_id="n1",
+        source="naukri",
+        title="Data Analyst",
+        company="FinIndia",
+        location="Bengaluru, Karnataka",
+        remote=False,
+        url="https://www.naukri.com/job-listings-1",
+        apply_url="https://www.naukri.com/job-listings-1",
+    )
+    assert passes_prefilter(blr_job, profile)[0] is True
+
+    dubai_job = JobRecord(
+        external_id="ng1",
+        source="naukrigulf",
+        title="IT Support Engineer",
+        company="GulfTech",
+        location="Dubai, United Arab Emirates",
+        remote=False,
+        url="https://www.naukrigulf.com/job-1",
+        apply_url="https://www.naukrigulf.com/job-1",
+    )
+    assert passes_prefilter(dubai_job, profile)[0] is True
+
+    berlin_job = JobRecord(
+        external_id="e1",
+        source="indeed",
+        title="IT Support Engineer",
+        company="EuroCorp",
+        location="Berlin, Germany",
+        remote=False,
+        url="https://de.indeed.com/viewjob?jk=1",
+        apply_url="https://de.indeed.com/viewjob?jk=1",
+    )
+    assert passes_prefilter(berlin_job, profile)[0] is False
+
+    assert detect_ats_platform("https://www.linkedin.com/jobs/view/123") == "linkedin"
+    assert detect_ats_platform("https://www.naukri.com/job-1") == "naukri"
+    assert detect_ats_platform("https://www.naukrigulf.com/job-1") == "naukrigulf"
+    assert detect_ats_platform("https://in.indeed.com/viewjob?jk=1") == "indeed"
+    assert detect_ats_platform("https://www.bayt.com/en/uae/jobs/ai-1/") == "bayt"
+    assert detect_ats_platform("https://www.gulftalent.com/uae/jobs/data-1") == "gulftalent"
+    assert detect_ats_platform("https://ae.talent.com/view?id=123") == "talent"
+    assert "Verification/anti-bot" in detect_page_blocker("<div class='cf-turnstile'></div>", "https://in.indeed.com")
+
+    # Portal search-query tags must not let unrelated titles slip past prefilter
+    unrelated_portal_job = JobRecord(
+        external_id="gt-pro",
+        source="gulftalent",
+        title="Public Relations Officer",
+        company="SomeCo",
+        location="Dubai, UAE",
+        url="https://www.gulftalent.com/uae/jobs/pro-1",
+        apply_url="https://www.gulftalent.com/uae/jobs/pro-1",
+        tags=["AI Developer", "UAE"],
+    )
+    assert passes_prefilter(unrelated_portal_job, profile)[0] is False
+
+
+def test_pipeline_end_to_end_mocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.services.pipeline.TAILORED_DIR", tmp_path / "tailored")
+    db = Database(tmp_path / "pipe.db")
+
+    sample_resume = _sample_resume()
+    profile = CandidateProfile(
+        full_name="Alex Rivera",
+        email="alex@example.com",
+        phone="+1-555-0100",
+        gemini_api_key="test-key",
+        master_resume_text="Alex Rivera IT Support & Data Analyst Python SQL",
+        structured_resume=sample_resume,
+        min_match_score=70,
+        max_applications_per_run=5,
+        auto_apply_enabled=True,
+    )
+    db.save_profile(profile)
+
+    mock_jobs = [
+        JobRecord(
+            external_id="gh-1",
+            source="greenhouse",
+            title="AI Developer",
+            company="TestAI",
+            location="Remote",
+            remote=True,
+            url="https://boards.greenhouse.io/testai/jobs/1",
+            apply_url="https://boards.greenhouse.io/testai/jobs/1",
+            description="Python, FastAPI, LLM tooling",
+            tags=["ai", "python"],
+        )
+    ]
+
+    with (
+        patch("app.services.pipeline.fetch_all_jobs", new=AsyncMock(return_value=(mock_jobs, ["[greenhouse:testai] fetched 1"]))),
+        patch("app.services.gemini_service.GeminiService.score_job", return_value=JobMatchResult(match_score=88, match_reason="Strong Python & AI fit", matched_skills=["Python", "FastAPI"], missing_skills=[])),
+        patch("app.services.gemini_service.GeminiService.tailor_for_job", return_value=TailoredApplicationPackage(tailored_resume=sample_resume, tailored_summary="Emphasized Python & LLM work.", cover_letter="Dear TestAI team...")),
+        patch("app.services.pipeline.apply_to_job", new=AsyncMock(return_value=ApplyResult(status="applied", notes="Successfully submitted via Greenhouse."))),
+    ):
+        run_id = asyncio.run(run_full_pipeline(db))
+
+    runs = db.list_runs()
+    assert runs[0]["id"] == run_id
+    assert runs[0]["status"] == "completed"
+    assert runs[0]["applied_count"] == 1
+
+    saved_jobs = db.list_jobs()
+    assert len(saved_jobs) == 1
+    assert saved_jobs[0].status == "applied"
+    assert saved_jobs[0].match_score == 88
+    assert Path(saved_jobs[0].tailored_resume_path).exists()
+
+
+def test_fastapi_routes_upload_and_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    test_db = Database(tmp_path / "api.db")
+    monkeypatch.setattr("app.main.db", test_db)
+    monkeypatch.setattr("app.main.UPLOADS_DIR", tmp_path / "uploads")
+    (tmp_path / "uploads").mkdir(parents=True, exist_ok=True)
+
+    # Create a real PDF to upload
+    pdf_file = tmp_path / "sample.pdf"
+    render_resume_pdf(_sample_resume(), pdf_file)
+
+    from app.main import app
+
+    client = TestClient(app)
+    assert client.get("/api/health").json() == {"status": "ok"}
+
+    with patch("app.main.GeminiService.parse_resume", return_value=_sample_resume()):
+        with pdf_file.open("rb") as fh:
+            resp = client.post("/api/resume/upload", files={"file": ("resume.pdf", fh, "application/pdf")})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["data"]["parsed"] is True
+
+    stats = client.get("/api/stats").json()
+    assert stats["total"] == 0
+
+    # Insert 3 jobs and verify bulk delete + delete all
+    test_db.upsert_jobs([
+        JobRecord(external_id="d1", source="naukri", title="IT Support", company="A", location="India", url="https://a", apply_url="https://a"),
+        JobRecord(external_id="d2", source="indeed", title="Data Analyst", company="B", location="Dubai", url="https://b", apply_url="https://b"),
+        JobRecord(external_id="d3", source="linkedin", title="AI Developer", company="C", location="Remote", url="https://c", apply_url="https://c"),
+    ])
+    jobs = client.get("/api/jobs").json()
+    assert len(jobs) == 3
+
+    del_bulk = client.post("/api/jobs/delete-bulk", json={"job_ids": [jobs[0]["id"], jobs[1]["id"]]}).json()
+    assert del_bulk["data"]["deleted"] == 2
+    assert len(client.get("/api/jobs").json()) == 1
+
+    del_all = client.delete("/api/jobs").json()
+    assert del_all["data"]["deleted"] == 1
+    assert client.get("/api/jobs").json() == []
+
+    stop_res = client.post("/api/runs/stop")
+    assert stop_res.status_code == 200
+    assert stop_res.json()["ok"] is True
+
+
+def test_pipeline_cancel_marks_stopped(tmp_path: Path) -> None:
+    db = Database(tmp_path / "cancel.db")
+    db.save_profile(
+        CandidateProfile(
+            full_name="Alex Rivera",
+            email="alex@example.com",
+            gemini_api_key="test-key",
+            master_resume_text="Alex Rivera IT Support",
+            structured_resume=_sample_resume(),
+        )
+    )
+    cancel_event = asyncio.Event()
+    cancel_event.set()
+    run_id = asyncio.run(run_full_pipeline(db, cancel_event=cancel_event))
+    runs = db.list_runs()
+    assert runs[0]["id"] == run_id
+    assert runs[0]["status"] == "stopped"
+
+
+def test_gemini_retries_temporary_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from app.services.gemini_service import GeminiService
+
+    calls = {"n": 0}
+
+    def fake_generate_content(**kwargs):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("503 UNAVAILABLE. Spikes in demand are usually temporary.")
+        return SimpleNamespace(text='{"match_score": 85, "match_reason": "Good fit", "matched_skills": ["Python"], "missing_skills": []}')
+
+    fake_client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+    monkeypatch.setattr("app.services.gemini_service.time.sleep", lambda _s: None)
+    svc = GeminiService(api_key="test-key", model="gemini-3.5-flash-lite")
+    monkeypatch.setattr(svc, "_client", lambda: fake_client)
+
+    res = svc._generate_json("test prompt", JobMatchResult)
+    assert calls["n"] == 3
+    assert res.match_score == 85
+
+
+def test_manual_job_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    test_db = Database(tmp_path / "manual.db")
+    monkeypatch.setattr("app.main.db", test_db)
+    from app.main import app
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/jobs/manual",
+        json={
+            "title": "AI Developer",
+            "company": "GulfAI",
+            "location": "Dubai, UAE",
+            "source": "naukrigulf",
+            "url": "https://www.naukrigulf.com/ai-dev-123",
+            "description": "Build Python LLM services",
+            "auto_tailor": False,
+        },
+    )
+    assert resp.status_code == 200
+    jobs = client.get("/api/jobs").json()
+    assert len(jobs) == 1
+    assert jobs[0]["source"] == "naukrigulf"
+
+
+def test_cover_letter_generator_and_pdf_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.gemini_service import GeneratedCoverLetter
+
+    test_db = Database(tmp_path / "cl.db")
+    test_db.save_profile(
+        CandidateProfile(
+            full_name="Alex Rivera",
+            email="alex@example.com",
+            phone="+971-50-000-0000",
+            location="Dubai, UAE",
+            gemini_api_key="test-key",
+            master_resume_text="Alex Rivera Python SQL FastAPI AI Developer",
+            structured_resume=_sample_resume(),
+        )
+    )
+    test_db.upsert_jobs([
+        JobRecord(
+            external_id="cl-1",
+            source="bayt",
+            title="AI Developer",
+            company="DubaiAI",
+            location="Dubai, UAE",
+            url="https://www.bayt.com/en/uae/jobs/ai-1/",
+            apply_url="https://www.bayt.com/en/uae/jobs/ai-1/",
+            description="Build FastAPI LLM services and SQL pipelines.",
+        )
+    ])
+    job_id = test_db.list_jobs()[0].id
+
+    monkeypatch.setattr("app.main.db", test_db)
+    monkeypatch.setattr("app.main.TAILORED_DIR", tmp_path / "tailored")
+    from app.main import app
+
+    client = TestClient(app)
+    mock_cl = GeneratedCoverLetter(
+        subject="Application for AI Developer — Alex Rivera",
+        cover_letter="Dear Hiring Team,\n\nI am excited to apply for the AI Developer role at DubaiAI.\n\nSincerely,\nAlex Rivera",
+        key_highlights=["Python & FastAPI backend experience", "SQL data pipelines"],
+    )
+
+    with patch("app.main.GeminiService.generate_cover_letter", return_value=mock_cl):
+        gen_resp = client.post(f"/api/jobs/{job_id}/cover-letter", json={"tone": "professional"})
+        assert gen_resp.status_code == 200
+        assert "DubaiAI" in gen_resp.json()["data"]["cover_letter"]
+
+        standalone_resp = client.post(
+            "/api/cover-letter/generate",
+            json={"title": "Data Analyst", "company": "Careem", "description": "SQL and Power BI"},
+        )
+        assert standalone_resp.status_code == 200
+        assert standalone_resp.json()["data"]["subject"].startswith("Application")
+
+    save_resp = client.put(f"/api/jobs/{job_id}/cover-letter", json={"cover_letter": "Edited letter body.\n\nRegards,\nAlex Rivera"})
+    assert save_resp.status_code == 200
+
+    pdf_resp = client.get(f"/api/jobs/{job_id}/cover-letter-pdf")
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.headers["content-type"] == "application/pdf"
+    assert pdf_resp.content[:4] == b"%PDF"
+
+    standalone_pdf = client.post(
+        "/api/cover-letter/pdf",
+        json={"title": "Data Analyst", "company": "Careem", "cover_letter": "Custom standalone letter."},
+    )
+    assert standalone_pdf.status_code == 200
+    assert standalone_pdf.content[:4] == b"%PDF"
+
+
+def test_ats_gap_analysis_and_build_pdf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.gemini_service import AtsGapAnalysis, AtsGapItem, BuiltAtsResumeResult
+
+    test_db = Database(tmp_path / "ats.db")
+    test_db.save_profile(
+        CandidateProfile(
+            full_name="Alex Rivera",
+            email="alex@example.com",
+            location="Dubai, UAE",
+            gemini_api_key="test-key",
+            master_resume_text="Alex Rivera Python SQL IT Support",
+            structured_resume=_sample_resume(),
+        )
+    )
+    test_db.upsert_jobs([
+        JobRecord(
+            external_id="ats-1",
+            source="bayt",
+            title="AI Developer",
+            company="DubaiAI",
+            location="Dubai, UAE",
+            url="https://www.bayt.com/en/uae/jobs/ai-2/",
+            apply_url="https://www.bayt.com/en/uae/jobs/ai-2/",
+            description="Requires Python, FastAPI, Docker, and RAG pipelines.",
+        )
+    ])
+    job_id = test_db.list_jobs()[0].id
+
+    monkeypatch.setattr("app.main.db", test_db)
+    monkeypatch.setattr("app.main.TAILORED_DIR", tmp_path / "tailored")
+    from app.main import app
+
+    client = TestClient(app)
+
+    mock_analysis = AtsGapAnalysis(
+        current_ats_score=65,
+        projected_ats_score=90,
+        summary_assessment="Strong Python base; adding Docker and RAG raises ATS score to 90%.",
+        matched_keywords=["Python", "FastAPI"],
+        missing_keywords=["Docker", "RAG"],
+        gaps=[
+            AtsGapItem(
+                category="Technical Skill",
+                gap_title="Docker Containerization",
+                jd_requirement="Deploy FastAPI services in Docker",
+                why_missing="Docker is not explicitly listed in Skills.",
+                suggested_skill="Docker",
+                suggested_bullet="Containerized FastAPI AI services using Docker for reproducible deployment.",
+                estimated_score_boost=12,
+                requires_candidate_confirmation=True,
+            )
+        ],
+    )
+
+    with patch("app.main.GeminiService.analyze_ats_gaps", return_value=mock_analysis):
+        resp = client.post("/api/ats/analyze", json={"job_id": job_id, "title": "AI Developer", "company": "DubaiAI", "description": "Python FastAPI Docker RAG"})
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["current_ats_score"] == 65
+        assert data["projected_ats_score"] == 90
+        assert len(data["gaps"]) == 1
+
+    mock_built = BuiltAtsResumeResult(
+        ats_resume=_sample_resume(),
+        final_ats_score=90,
+        changes_made=["Added Docker to Skills", "Included FastAPI containerization bullet"],
+    )
+    with patch("app.main.GeminiService.build_ats_resume_with_points", return_value=mock_built):
+        build_resp = client.post(
+            "/api/ats/build-pdf",
+            json={
+                "job_id": job_id,
+                "title": "AI Developer",
+                "company": "DubaiAI",
+                "description": "Python FastAPI Docker RAG",
+                "approved_skills": ["Docker"],
+                "approved_bullets": ["Containerized FastAPI AI services using Docker."],
+            },
+        )
+        assert build_resp.status_code == 200
+        bdata = build_resp.json()["data"]
+        assert bdata["final_ats_score"] == 90
+
+        pdf_resp = client.get(bdata["pdf_url"])
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.content[:4] == b"%PDF"
+
+    updated_job = test_db.get_job(job_id)
+    assert updated_job is not None
+    assert updated_job.match_score == 90
+    assert updated_job.status == "tailored"
+
+
+def test_applied_jobs_preserved_on_delete_and_deduplicated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    test_db = Database(tmp_path / "applied_keep.db")
+    monkeypatch.setattr("app.main.db", test_db)
+    from app.main import app
+
+    client = TestClient(app)
+    test_db.upsert_jobs([
+        JobRecord(
+            external_id="app-1",
+            source="linkedin",
+            title="AI Developer",
+            company="GulfTech",
+            location="Dubai, UAE",
+            url="https://linkedin.com/jobs/view/100",
+            apply_url="https://linkedin.com/jobs/view/100",
+        ),
+        JobRecord(
+            external_id="new-2",
+            source="bayt",
+            title="IT Support Specialist",
+            company="DesertNet",
+            location="Abu Dhabi, UAE",
+            url="https://bayt.com/en/uae/jobs/200",
+            apply_url="https://bayt.com/en/uae/jobs/200",
+        ),
+    ])
+
+    jobs = test_db.list_jobs()
+    applied_id = next(j.id for j in jobs if j.external_id == "app-1")
+    other_id = next(j.id for j in jobs if j.external_id == "new-2")
+    assert client.post(f"/api/jobs/{applied_id}/mark-applied").status_code == 200
+
+    # Active queue hides applied job; applied filter returns it
+    assert [j["id"] for j in client.get("/api/jobs?status=active").json()] == [other_id]
+    assert [j["id"] for j in client.get("/api/jobs?status=applied").json()] == [applied_id]
+
+    # Bulk delete and delete-all must preserve applied jobs
+    bulk_res = client.post("/api/jobs/delete-bulk", json={"job_ids": [applied_id, other_id]}).json()
+    assert bulk_res["data"]["deleted"] == 1
+    assert [j["id"] for j in client.get("/api/jobs?status=all").json()] == [applied_id]
+
+    test_db.upsert_jobs([
+        JobRecord(
+            external_id="new-3",
+            source="talent",
+            title="Data Analyst",
+            company="DataCo",
+            location="India",
+            url="https://in.talent.com/view?id=3",
+            apply_url="https://in.talent.com/view?id=3",
+        )
+    ])
+    del_all_res = client.delete("/api/jobs").json()
+    assert del_all_res["data"]["deleted"] == 1
+    assert [j["id"] for j in client.get("/api/jobs?status=all").json()] == [applied_id]
+
+    # Re-fetching the same job from a different portal or with UTM params must be skipped
+    dup_same_title = JobRecord(
+        external_id="bayt-clone-999",
+        source="bayt",
+        title="AI Developer!",
+        company="GulfTech",
+        location="Dubai, UAE",
+        url="https://bayt.com/en/uae/jobs/ai-dev-999?utm_source=test",
+        apply_url="https://bayt.com/en/uae/jobs/ai-dev-999?utm_source=test",
+    )
+    ins, ex = test_db.upsert_jobs([dup_same_title])
+    assert ins == 0
+    assert ex == 1
+    assert test_db.is_already_applied(dup_same_title) is True

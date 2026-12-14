@@ -1,0 +1,62 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+DATA_DIR = BASE_DIR / "data"
+UPLOADS_DIR = DATA_DIR / "uploads"
+TAILORED_DIR = DATA_DIR / "tailored_resumes"
+SCREENSHOTS_DIR = DATA_DIR / "screenshots"
+BROWSER_PROFILE_DIR = DATA_DIR / "browser_profile"
+DB_PATH = DATA_DIR / "job_ai.db"
+
+for directory in (DATA_DIR, UPLOADS_DIR, TAILORED_DIR, SCREENSHOTS_DIR, BROWSER_PROFILE_DIR):
+    directory.mkdir(parents=True, exist_ok=True)
+
+
+def get_gemini_api_key() -> str:
+    return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def get_gemini_model() -> str:
+    return os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+
+
+DEFAULT_TARGET_ROLES = [
+    "IT",
+    "Data Analyst",
+    "IT Support",
+    "AI Developer",
+]
+
+DEFAULT_LOCATIONS = ["India", "UAE", "Remote"]
+
+# Public ATS company boards curated with active IT / Data / AI / Support hiring.
+# Users can add or remove slugs from the dashboard UI at any time.
+DEFAULT_ATS_BOARDS: dict[str, list[str]] = {
+    "greenhouse": [
+        "anthropic",
+        "gitlab",
+        "canonical",
+        "automattic",
+        "zapier",
+        "cloudflare",
+    ],
+    "lever": [
+        "plaid",
+        "mistral",
+        "huggingface",
+        "spotify",
+    ],
+    "ashby": [
+        "openai",
+        "perplexity",
+        "cohere",
+        "linear",
+        "notion",
+    ],
+}

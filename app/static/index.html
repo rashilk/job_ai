@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Job AI — Automated Job Finder, Tailoring & Auto-Apply</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>Job AI</h1>
+        <p class="subtitle">Multi-Source Job Finder • Gemini PDF Tailoring • ATS Auto-Apply</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="runBadge" class="badge badge-idle">Idle</span>
+      <button id="loginBrowserBtn" class="btn btn-secondary" title="Open Chromium to sign in to LinkedIn, Naukri, NaukriGulf & Indeed once">
+        Open Login Browser
+      </button>
+      <button id="stopTopBtn" class="btn btn-danger hidden" title="Stop the currently running pipeline">
+        Stop Run
+      </button>
+      <button id="dryRunBtn" class="btn btn-secondary" title="Discover, score, tailor PDFs, and pre-fill forms without clicking final submit">
+        Dry Run
+      </button>
+      <button id="fullAutoBtn" class="btn btn-primary" title="Discover, score, tailor PDFs, and auto-submit supported applications">
+        Run Full Auto
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="stats-grid" id="statsGrid">
+      <div class="stat-card"><span class="stat-label">Total Jobs</span><strong id="statTotal">0</strong></div>
+      <div class="stat-card"><span class="stat-label">Matched</span><strong id="statMatched">0</strong></div>
+      <div class="stat-card"><span class="stat-label">Tailored PDFs</span><strong id="statTailored">0</strong></div>
+      <div class="stat-card stat-success"><span class="stat-label">Applied</span><strong id="statApplied">0</strong></div>
+      <div class="stat-card stat-warn"><span class="stat-label">Needs Manual Action</span><strong id="statManual">0</strong></div>
+    </section>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="jobsTab">Jobs &amp; Applications</button>
+      <button class="tab-btn" id="appliedTabBtn" data-tab="appliedTab">Applied Jobs (0)</button>
+      <button class="tab-btn" data-tab="atsTab">ATS Gap &amp; Builder</button>
+      <button class="tab-btn" data-tab="coverLetterTab">Cover Letter Generator</button>
+      <button class="tab-btn" data-tab="profileTab">Master PDF &amp; Profile</button>
+      <button class="tab-btn" data-tab="settingsTab">Sources &amp; Rules</button>
+      <button class="tab-btn" data-tab="runsTab">Run Logs</button>
+    </nav>
+
+    <!-- TAB 1: JOBS -->
+    <section id="jobsTab" class="tab-panel active">
+      <div class="toolbar">
+        <div class="filter-group">
+          <label for="statusFilter">Status:</label>
+          <select id="statusFilter">
+            <option value="active" selected>Active Queue (Not Applied)</option>
+            <option value="all">All (Including Applied)</option>
+            <option value="applied">Applied Only</option>
+            <option value="needs_manual_action">Needs Manual Action</option>
+            <option value="tailored">Tailored Ready</option>
+            <option value="matched">Matched</option>
+            <option value="discovered">Discovered</option>
+            <option value="filtered_out">Filtered Out</option>
+            <option value="failed">Failed</option>
+          </select>
+        </div>
+        <input id="searchInput" type="search" placeholder="Filter by title, company, or skill..." />
+        <div class="filter-group">
+          <button id="addManualJobBtn" type="button" class="btn btn-primary">+ Add Job</button>
+          <button id="selectAllBtn" type="button" class="btn btn-secondary">Select All</button>
+          <button id="deleteSelectedBtn" type="button" class="btn btn-danger">Delete Selected (0)</button>
+          <button id="deleteAllBtn" type="button" class="btn btn-danger">Delete All</button>
+          <button id="refreshJobsBtn" type="button" class="btn btn-secondary">Refresh</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="jobs-table">
+          <thead>
+            <tr>
+              <th style="width:36px;"><input type="checkbox" id="selectAllJobs" title="Select all visible jobs" /></th>
+              <th>Match</th>
+              <th>Role &amp; Company</th>
+              <th>Source / Location</th>
+              <th>Status</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="jobsTableBody">
+            <tr><td colspan="6" class="empty">No jobs yet. Upload your PDF resume, configure Gemini &amp; click "Run Full Auto".</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 2: PROFILE & RESUME -->
+    <section id="profileTab" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>1. Upload Master Resume (PDF)</h2>
+          <p class="hint">Upload your master PDF resume. Gemini extracts your real experience, skills, and education so every application stays truthful and ATS-ready.</p>
+          <div class="upload-box">
+            <input type="file" id="resumeFile" accept="application/pdf,.pdf" />
+            <button id="uploadResumeBtn" class="btn btn-primary">Upload &amp; Parse PDF</button>
+          </div>
+          <div id="resumeStatus" class="resume-preview">No resume uploaded yet.</div>
+        </div>
+
+        <div class="card">
+          <h2>2. Candidate Application Details</h2>
+          <p class="hint">Used to auto-fill Greenhouse, Lever, and Ashby application forms and screening questions.</p>
+          <form id="profileForm" class="form-grid">
+            <label>Full Name <input name="full_name" required /></label>
+            <label>Email <input name="email" type="email" required /></label>
+            <label>Phone <input name="phone" /></label>
+            <label>Location <input name="location" placeholder="Remote / City, Country" /></label>
+            <label>Country <input name="country" placeholder="e.g. India / United States" /></label>
+            <label>Years of Experience <input name="years_of_experience" placeholder="e.g. 2" /></label>
+            <label>LinkedIn URL <input name="linkedin_url" placeholder="https://linkedin.com/in/..." /></label>
+            <label>GitHub URL <input name="github_url" placeholder="https://github.com/..." /></label>
+            <label>Portfolio / Website <input name="portfolio_url" /></label>
+            <label>Notice Period <input name="notice_period" placeholder="Immediate / 30 days" /></label>
+            <label>Salary Expectation <input name="salary_expectation" placeholder="Optional" /></label>
+            <label>Work Authorization <input name="work_authorization" /></label>
+            <label class="checkbox-label">
+              <input type="checkbox" name="requires_sponsorship" />
+              Requires Visa Sponsorship
+            </label>
+            <div class="full-span">
+              <button type="submit" class="btn btn-primary">Save Candidate Profile</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SOURCES & RULES -->
+    <section id="settingsTab" class="tab-panel">
+      <div class="card">
+        <h2>Gemini AI, Job Sources &amp; Full-Auto Guardrails</h2>
+        <form id="settingsForm" class="form-grid">
+          <label>
+            Gemini API Key
+            <input name="gemini_api_key" type="password" placeholder="Paste your Google Gemini API key (or set GEMINI_API_KEY in .env)" />
+          </label>
+          <label>
+            Gemini Model
+            <input name="gemini_model" placeholder="gemini-3.5-flash-lite" />
+          </label>
+          <label class="full-span">
+            Target Roles (comma-separated)
+            <input name="target_roles" placeholder="IT, Data Analyst, IT Support, AI Developer" />
+          </label>
+          <label>
+            Target Locations (comma-separated)
+            <input name="target_locations" placeholder="India, UAE, Remote" />
+          </label>
+          <label>
+            Excluded Keywords (comma-separated)
+            <input name="excluded_keywords" placeholder="clearance, unpaid, intern" />
+          </label>
+          <label>
+            Min Match Score (0-100)
+            <input name="min_match_score" type="number" min="0" max="100" />
+          </label>
+          <label>
+            Max Applications Per Run
+            <input name="max_applications_per_run" type="number" min="1" max="50" />
+          </label>
+
+          <div class="full-span source-checks">
+            <strong>Enabled Job Sources:</strong>
+            <button type="button" id="selectAllSourcesBtn" class="btn btn-secondary btn-sm">Select All</button>
+            <button type="button" id="clearAllSourcesBtn" class="btn btn-secondary btn-sm">Clear All</button>
+            <label><input type="checkbox" value="linkedin" class="src-chk" /> LinkedIn</label>
+            <label><input type="checkbox" value="bayt" class="src-chk" /> Bayt (UAE)</label>
+            <label><input type="checkbox" value="gulftalent" class="src-chk" /> GulfTalent (UAE)</label>
+            <label><input type="checkbox" value="talent" class="src-chk" /> Talent.com (IN/AE)</label>
+            <label><input type="checkbox" value="indeed" class="src-chk" /> Indeed (IN/AE)</label>
+            <label><input type="checkbox" value="naukri" class="src-chk" /> Naukri (India)</label>
+            <label><input type="checkbox" value="naukrigulf" class="src-chk" /> NaukriGulf (UAE)</label>
+            <label><input type="checkbox" value="remotive" class="src-chk" /> Remotive</label>
+            <label><input type="checkbox" value="remoteok" class="src-chk" /> RemoteOK</label>
+            <label><input type="checkbox" value="arbeitnow" class="src-chk" /> Arbeitnow</label>
+            <label><input type="checkbox" value="greenhouse" class="src-chk" /> Greenhouse</label>
+            <label><input type="checkbox" value="lever" class="src-chk" /> Lever</label>
+            <label><input type="checkbox" value="ashby" class="src-chk" /> Ashby</label>
+          </div>
+
+          <label>
+            Optional SerpAPI Key (Google Jobs India/UAE)
+            <input name="serpapi_api_key" type="password" placeholder="Optional fallback covering Naukri/Indeed/LinkedIn" />
+          </label>
+          <label>
+            Optional JSearch RapidAPI Key
+            <input name="jsearch_api_key" type="password" placeholder="Optional RapidAPI key for India/UAE aggregation" />
+          </label>
+
+          <label class="full-span">
+            Greenhouse Company Slugs (comma-separated)
+            <input name="greenhouse_boards" placeholder="gitlab, canonical, automattic, zapier, cloudflare" />
+          </label>
+          <label>
+            Lever Company Slugs
+            <input name="lever_boards" placeholder="mistral, huggingface" />
+          </label>
+          <label>
+            Ashby Company Slugs
+            <input name="ashby_boards" placeholder="perplexity, cohere, linear, notion" />
+          </label>
+
+          <label class="checkbox-label">
+            <input type="checkbox" name="auto_apply_enabled" />
+            Enable Full Auto-Apply on Run
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" name="headless_browser" />
+            Run Browser Headless (uncheck to watch forms live)
+          </label>
+
+          <div class="full-span">
+            <button type="submit" class="btn btn-primary">Save Settings</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- TAB 4: RUN LOGS -->
+    <section id="runsTab" class="tab-panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2>Execution Logs</h2>
+          <div class="filter-group">
+            <button id="stopRunBtn" type="button" class="btn btn-danger hidden">Stop Running Job</button>
+            <button id="clearRunsBtn" type="button" class="btn btn-danger">Clear Logs</button>
+            <button id="refreshRunsBtn" type="button" class="btn btn-secondary">Refresh Logs</button>
+          </div>
+        </div>
+        <div id="runsList" class="runs-list">No runs recorded yet.</div>
+      </div>
+    </section>
+
+    <!-- TAB 5: COVER LETTER GENERATOR -->
+    <section id="coverLetterTab" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Generate Cover Letter from JD</h2>
+          <p class="hint">Paste any Job Description to generate a tailored, truthful cover letter grounded in your uploaded PDF resume.</p>
+          <form id="standaloneCoverForm" class="form-grid">
+            <label>Job Title <input name="title" placeholder="e.g. AI Developer / Data Analyst" /></label>
+            <label>Company <input name="company" placeholder="e.g. Emirates Group" /></label>
+            <label>Location <input name="location" placeholder="Dubai, UAE / Remote" /></label>
+            <label>Tone
+              <select name="tone">
+                <option value="professional">Professional</option>
+                <option value="concise and direct">Concise &amp; Direct</option>
+                <option value="technical and impact-driven">Technical &amp; Impact-Driven</option>
+                <option value="enthusiastic">Enthusiastic</option>
+              </select>
+            </label>
+            <label class="full-span">Extra Notes / Focus (optional)
+              <input name="extra_notes" placeholder="e.g. Highlight immediate availability in UAE and Python/SQL projects" />
+            </label>
+            <label class="full-span">Job Description (JD) *
+              <textarea name="description" rows="9" required placeholder="Paste the full job description here..."></textarea>
+            </label>
+            <div class="full-span">
+              <button type="submit" class="btn btn-primary">Generate Cover Letter</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Generated Cover Letter</h2>
+          <div id="clSubjectBox" class="hint" style="margin-bottom:0.6rem;">Subject line will appear here.</div>
+          <div id="clHighlightsBox" class="resume-preview" style="max-height:110px;margin-bottom:0.8rem;">Key JD highlights addressed will appear here.</div>
+          <textarea id="clOutputText" rows="13" placeholder="Your tailored cover letter will appear here. You can edit it directly before copying or exporting to PDF."></textarea>
+          <div class="filter-group" style="margin-top:0.8rem;">
+            <button id="copyStandaloneClBtn" type="button" class="btn btn-secondary">Copy Text</button>
+            <button id="downloadStandaloneClPdfBtn" type="button" class="btn btn-primary">Download Cover Letter PDF</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: ATS GAP ANALYZER & RESUME BUILDER -->
+    <section id="atsTab" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>1. Target Job Description (JD)</h2>
+          <p class="hint">Pick an existing job or paste any JD. Job AI will compare your master PDF resume, calculate your current ATS score, list every gap and its +ATS% impact, and build an optimized ATS PDF with the points you confirm.</p>
+          <div class="form-grid">
+            <label class="full-span">Load from Saved Jobs (optional)
+              <select id="atsJobSelect">
+                <option value="">-- Or paste custom JD below --</option>
+              </select>
+            </label>
+            <label>Job Title <input id="atsTitle" placeholder="e.g. AI Developer / Data Analyst" /></label>
+            <label>Company <input id="atsCompany" placeholder="e.g. Emirates Group" /></label>
+            <label class="full-span">Job Description (JD) *
+              <textarea id="atsDescription" rows="10" placeholder="Paste the full job description here..."></textarea>
+            </label>
+            <label class="full-span">Extra Instructions for ATS Builder (optional)
+              <input id="atsExtraNotes" placeholder="e.g. Prioritize Python, FastAPI, and UAE/India remote projects at the top" />
+            </label>
+            <div class="full-span filter-group">
+              <button id="atsAnalyzeBtn" type="button" class="btn btn-primary">Analyze JD &amp; Find Gaps</button>
+              <button id="atsBuildBtn" type="button" class="btn btn-secondary">Build ATS Resume PDF</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>2. ATS Score, Gaps &amp; Suggested Points</h2>
+          <div id="atsScoreBanner" class="resume-preview" style="margin-bottom:0.85rem;">Run "Analyze JD &amp; Find Gaps" to see your current ATS score, missing keywords, and projected ATS score.</div>
+          <div id="atsKeywordsBox" style="margin-bottom:0.85rem;"></div>
+          <div class="filter-group" style="margin-bottom:0.75rem;">
+            <button id="atsSelectAllGapsBtn" type="button" class="btn btn-secondary btn-sm">Select All Gaps</button>
+            <button id="atsClearGapsBtn" type="button" class="btn btn-secondary btn-sm">Clear Selection</button>
+            <a id="atsDownloadPdfLink" class="btn btn-primary btn-sm hidden" target="_blank">Download Built ATS PDF</a>
+          </div>
+          <div id="atsGapsList">No gap analysis run yet.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- APPLIED JOBS TAB (Protected from Delete All) -->
+    <section id="appliedTab" class="tab-panel">
+      <div class="toolbar">
+        <div>
+          <h2 style="margin:0;font-size:1.1rem;">Applied Jobs History</h2>
+          <p class="hint" style="margin:0;">Jobs move here automatically once applied. Protected when you click Delete All, and never matched again in future runs.</p>
+        </div>
+        <div class="filter-group">
+          <input id="appliedSearchInput" type="search" placeholder="Search applied jobs..." style="max-width:280px;" />
+          <button id="refreshAppliedBtn" type="button" class="btn btn-secondary">Refresh</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="jobs-table">
+          <thead>
+            <tr>
+              <th>Match</th>
+              <th>Role &amp; Company</th>
+              <th>Source / Location</th>
+              <th>Applied Notes</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="appliedTableBody">
+            <tr><td colspan="5" class="empty">No applied jobs yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- JOB COVER LETTER MODAL -->
+  <div id="coverLetterModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="clModalTitle">Cover Letter</h2>
+          <p id="clModalSubtitle" class="hint"></p>
+        </div>
+        <button id="closeClModalBtn" type="button" class="btn btn-secondary">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <label>Tone
+            <select id="clModalTone">
+              <option value="professional">Professional</option>
+              <option value="concise and direct">Concise &amp; Direct</option>
+              <option value="technical and impact-driven">Technical &amp; Impact-Driven</option>
+              <option value="enthusiastic">Enthusiastic</option>
+            </select>
+          </label>
+          <label>Extra Focus (optional)
+            <input id="clModalNotes" placeholder="e.g. Emphasize IT Support & SQL troubleshooting" />
+          </label>
+        </div>
+        <div class="filter-group">
+          <button id="clModalGenBtn" type="button" class="btn btn-primary">Generate / Regenerate from JD</button>
+          <button id="clModalSaveBtn" type="button" class="btn btn-secondary">Save Edits</button>
+          <button id="clModalCopyBtn" type="button" class="btn btn-secondary">Copy</button>
+          <a id="clModalPdfLink" class="btn btn-secondary hidden" target="_blank">Download PDF</a>
+        </div>
+        <div id="clModalHighlights" class="hint"></div>
+        <textarea id="clModalText" rows="13" placeholder="Click 'Generate / Regenerate from JD' to write a cover letter tailored to this job description..."></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- JOB DETAIL MODAL -->
+  <div id="jobModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="modalTitle">Job Details</h2>
+          <p id="modalSubtitle" class="hint"></p>
+        </div>
+        <button id="closeModalBtn" class="btn btn-secondary">Close</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- MANUAL ADD JOB MODAL (e.g. NaukriGulf / Naukri / Indeed) -->
+  <div id="manualJobModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2>Add Job Manually (NaukriGulf / Naukri / Indeed)</h2>
+          <p class="hint">Paste job details from any blocked portal to score, generate a tailored PDF, and track.</p>
+        </div>
+        <button id="closeManualModalBtn" type="button" class="btn btn-secondary">Close</button>
+      </div>
+      <form id="manualJobForm" class="modal-body form-grid">
+        <label>Job Title <input name="title" required placeholder="e.g. AI Developer / IT Support / Data Analyst" /></label>
+        <label>Company <input name="company" required placeholder="e.g. Emirates Group" /></label>
+        <label>Location <input name="location" value="Dubai, UAE" /></label>
+        <label>Portal
+          <select name="source">
+            <option value="naukrigulf">NaukriGulf</option>
+            <option value="naukri">Naukri</option>
+            <option value="indeed">Indeed</option>
+            <option value="linkedin">LinkedIn</option>
+            <option value="external">Other</option>
+          </select>
+        </label>
+        <label class="full-span">Job URL <input name="url" type="url" required placeholder="https://www.naukrigulf.com/..." /></label>
+        <label class="full-span">Job Description <textarea name="description" rows="6" placeholder="Paste the job description &amp; requirements for accurate Gemini tailoring..."></textarea></label>
+        <div class="full-span">
+          <button type="submit" class="btn btn-primary">Save, Score &amp; Tailor PDF</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
