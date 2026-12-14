@@ -3,15 +3,16 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from playwright.async_api import Page
-
-from app.config import SCREENSHOTS_DIR
+from app.config import IS_VERCEL, SCREENSHOTS_DIR
 from app.models import CandidateProfile, JobRecord
 from app.services.gemini_service import GeminiService
-from app.services.portals import detect_page_blocker, persistent_browser_context
+from app.services.portals import detect_page_blocker, is_playwright_available, persistent_browser_context
 from app.services.sources import detect_ats_platform
+
+if TYPE_CHECKING:
+    from playwright.async_api import Page
 
 
 @dataclass
@@ -674,6 +675,11 @@ async def apply_to_job(
         return ApplyResult(
             "needs_manual_action",
             "Missing candidate Full Name or Email in Profile. Save profile details before auto-applying.",
+        )
+    if IS_VERCEL or not is_playwright_available():
+        return ApplyResult(
+            "needs_manual_action",
+            "Browser auto-apply requires running locally (.\\run.ps1). Download your tailored PDF and click Open to submit.",
         )
 
     try:

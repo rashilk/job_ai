@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from app.config import TAILORED_DIR
+from app.config import IS_VERCEL, TAILORED_DIR
 from app.database import Database
 from app.models import CandidateProfile, JobRecord
 from app.services.applier import apply_to_job
@@ -152,7 +152,7 @@ async def run_full_pipeline(
             else:
                 to_score.append(job)
 
-        score_batch = to_score[:30]
+        score_batch = to_score[:12] if IS_VERCEL else to_score[:30]
         log(
             f"Pre-filter kept {len(to_score)} relevant jobs (filtered out {prefiltered_out}); "
             f"scoring top {len(score_batch)} with Gemini..."
@@ -189,7 +189,8 @@ async def run_full_pipeline(
         db.update_run(run_id, matched_count=matched_count)
 
         # Tailor resumes for top matched jobs
-        to_tailor = db.list_jobs(status="matched", limit=max(max_apps, 10))
+        tailor_limit = min(max(max_apps, 5), 5) if IS_VERCEL else max(max_apps, 10)
+        to_tailor = db.list_jobs(status="matched", limit=tailor_limit)
         for job in to_tailor:
             check_cancelled()
             try:
@@ -202,7 +203,9 @@ async def run_full_pipeline(
 
         db.update_run(run_id, tailored_count=tailored_count)
 
-        if auto_apply or dry_run:
+        if IS_VERCEL and (auto_apply or dry_run):
+            log("Vercel serverless mode: Playwright desktop auto-apply is skipped. Tailored PDFs are ready for download and manual 1-click apply.")
+        elif auto_apply or dry_run:
             candidates = db.list_jobs(status="tailored", limit=max_apps)
             mode_label = "DRY RUN" if dry_run else "FULL AUTO APPLY"
             log(f"Starting {mode_label} for up to {max_apps} tailored jobs ({len(candidates)} queued)...")

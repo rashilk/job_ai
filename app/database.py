@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import ssl
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
-from urllib.parse import urlparse
+from typing import Any, Iterator, Optional
+from urllib.parse import parse_qs, unquote, urlparse
 
-from app.config import DB_PATH
+from app.config import DB_PATH, get_database_url
 from app.models import CandidateProfile, JobRecord
 
 
@@ -31,70 +33,157 @@ def _norm_url(value: str) -> str:
     return raw.rstrip("/").lower()
 
 
+class _CursorWrapper:
+    def __init__(self, cursor: Any, is_pg: bool) -> None:
+        self._cur = cursor
+        self._is_pg = is_pg
+
+    def _to_dict(self, row: Any) -> Optional[dict[str, Any]]:
+        if row is None:
+            return None
+        if not self._is_pg:
+            return dict(row)
+        cols = [d[0] for d in self._cur.description]
+        return dict(zip(cols, row))
+
+    def fetchone(self) -> Optional[dict[str, Any]]:
+        return self._to_dict(self._cur.fetchone())
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        rows = self._cur.fetchall()
+        if not self._is_pg:
+            return [dict(r) for r in rows]
+        cols = [d[0] for d in self._cur.description]
+        return [dict(zip(cols, r)) for r in rows]
+
+    @property
+    def rowcount(self) -> int:
+        return int(self._cur.rowcount)
+
+    @property
+    def lastrowid(self) -> int:
+        return int(self._cur.lastrowid)
+
+
+class _SessionWrapper:
+    def __init__(self, conn: Any, is_pg: bool) -> None:
+        self._conn = conn
+        self._is_pg = is_pg
+
+    def execute(self, sql: str, params: Any = ()) -> _CursorWrapper:
+        if self._is_pg:
+            pg_sql = sql.replace("?", "%s")
+            cur = self._conn.cursor()
+            cur.execute(pg_sql, tuple(params))
+            return _CursorWrapper(cur, is_pg=True)
+        cur = self._conn.execute(sql, params)
+        return _CursorWrapper(cur, is_pg=False)
+
+
 class Database:
-    def __init__(self, db_path: Path = DB_PATH) -> None:
-        self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: Optional[Path] = None, database_url: Optional[str] = None) -> None:
+        resolved_url = (database_url if database_url is not None else (get_database_url() if db_path is None else "")).strip()
+        self.database_url = resolved_url
+        self.is_pg = bool(resolved_url.startswith(("postgres://", "postgresql://")))
+        self.db_path = db_path or DB_PATH
+        if not self.is_pg:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _raw_connect(self) -> Any:
+        if not self.is_pg:
+            conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        import pg8000.dbapi
+
+        parsed = urlparse(self.database_url)
+        qs = parse_qs(parsed.query)
+        sslmode = (qs.get("sslmode", ["require"])[0] or "require").lower()
+        ssl_ctx = None if sslmode == "disable" else ssl.create_default_context()
+        return pg8000.dbapi.connect(
+            host=parsed.hostname or "localhost",
+            port=parsed.port or 5432,
+            database=(parsed.path or "/postgres").lstrip("/") or "postgres",
+            user=unquote(parsed.username or ""),
+            password=unquote(parsed.password or ""),
+            ssl_context=ssl_ctx,
+        )
+
+    @contextmanager
+    def _connect(self) -> Iterator[_SessionWrapper]:
+        conn = self._raw_connect()
+        try:
+            yield _SessionWrapper(conn, self.is_pg)
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS profile (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    data_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    external_id TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    company TEXT NOT NULL,
-                    location TEXT DEFAULT '',
-                    remote INTEGER DEFAULT 1,
-                    url TEXT NOT NULL,
-                    apply_url TEXT NOT NULL,
-                    description TEXT DEFAULT '',
-                    tags_json TEXT DEFAULT '[]',
-                    published_at TEXT DEFAULT '',
-                    match_score INTEGER DEFAULT 0,
-                    match_reason TEXT DEFAULT '',
-                    matched_skills_json TEXT DEFAULT '[]',
-                    missing_skills_json TEXT DEFAULT '[]',
-                    status TEXT DEFAULT 'discovered',
-                    tailored_resume_path TEXT DEFAULT '',
-                    tailored_summary TEXT DEFAULT '',
-                    cover_letter TEXT DEFAULT '',
-                    application_notes TEXT DEFAULT '',
-                    screenshot_path TEXT DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    UNIQUE(source, external_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS runs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    started_at TEXT NOT NULL,
-                    finished_at TEXT DEFAULT '',
-                    status TEXT NOT NULL,
-                    fetched_count INTEGER DEFAULT 0,
-                    matched_count INTEGER DEFAULT 0,
-                    tailored_count INTEGER DEFAULT 0,
-                    applied_count INTEGER DEFAULT 0,
-                    manual_action_count INTEGER DEFAULT 0,
-                    logs_json TEXT DEFAULT '[]',
-                    error TEXT DEFAULT ''
-                );
-                """
+        pk_def = "SERIAL PRIMARY KEY" if self.is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                data_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS jobs (
+                id {pk_def},
+                external_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                company TEXT NOT NULL,
+                location TEXT DEFAULT '',
+                remote INTEGER DEFAULT 1,
+                url TEXT NOT NULL,
+                apply_url TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                tags_json TEXT DEFAULT '[]',
+                published_at TEXT DEFAULT '',
+                match_score INTEGER DEFAULT 0,
+                match_reason TEXT DEFAULT '',
+                matched_skills_json TEXT DEFAULT '[]',
+                missing_skills_json TEXT DEFAULT '[]',
+                status TEXT DEFAULT 'discovered',
+                tailored_resume_path TEXT DEFAULT '',
+                tailored_summary TEXT DEFAULT '',
+                cover_letter TEXT DEFAULT '',
+                application_notes TEXT DEFAULT '',
+                screenshot_path TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(source, external_id)
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS runs (
+                id {pk_def},
+                started_at TEXT NOT NULL,
+                finished_at TEXT DEFAULT '',
+                status TEXT NOT NULL,
+                fetched_count INTEGER DEFAULT 0,
+                matched_count INTEGER DEFAULT 0,
+                tailored_count INTEGER DEFAULT 0,
+                applied_count INTEGER DEFAULT 0,
+                manual_action_count INTEGER DEFAULT 0,
+                logs_json TEXT DEFAULT '[]',
+                error TEXT DEFAULT ''
+            )
+            """,
+        ]
+        with self._connect() as conn:
+            for stmt in statements:
+                conn.execute(stmt)
 
     def get_profile(self) -> CandidateProfile:
         with self._connect() as conn:
@@ -211,7 +300,7 @@ class Database:
                     return True
         return False
 
-    def _row_to_job(self, row: sqlite3.Row) -> JobRecord:
+    def _row_to_job(self, row: dict[str, Any]) -> JobRecord:
         return JobRecord(
             id=row["id"],
             external_id=row["external_id"],
@@ -306,6 +395,13 @@ class Database:
     def create_run(self) -> int:
         now = _utc_now()
         with self._connect() as conn:
+            if self.is_pg:
+                row = conn.execute(
+                    "INSERT INTO runs (started_at, status) VALUES (?, 'running') RETURNING id",
+                    (now,),
+                ).fetchone()
+                assert row is not None
+                return int(row["id"])
             cur = conn.execute(
                 "INSERT INTO runs (started_at, status) VALUES (?, 'running')",
                 (now,),

@@ -7,7 +7,8 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
-DATA_DIR = BASE_DIR / "data"
+IS_VERCEL = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+DATA_DIR = Path("/tmp/job_ai_data") if IS_VERCEL else (BASE_DIR / "data")
 UPLOADS_DIR = DATA_DIR / "uploads"
 TAILORED_DIR = DATA_DIR / "tailored_resumes"
 SCREENSHOTS_DIR = DATA_DIR / "screenshots"
@@ -16,6 +17,14 @@ DB_PATH = DATA_DIR / "job_ai.db"
 
 for directory in (DATA_DIR, UPLOADS_DIR, TAILORED_DIR, SCREENSHOTS_DIR, BROWSER_PROFILE_DIR):
     directory.mkdir(parents=True, exist_ok=True)
+
+
+def get_database_url() -> str:
+    return (
+        os.getenv("DATABASE_URL")
+        or os.getenv("POSTGRES_URL")
+        or ""
+    ).strip()
 
 
 def get_gemini_api_key() -> str:

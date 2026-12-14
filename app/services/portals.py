@@ -5,19 +5,31 @@ import html
 import json
 import re
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
 from urllib.parse import quote_plus
 
 import httpx
 from bs4 import BeautifulSoup
-from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 
-from app.config import BROWSER_PROFILE_DIR
+from app.config import BROWSER_PROFILE_DIR, IS_VERCEL
 from app.models import CandidateProfile, JobRecord
 
+if TYPE_CHECKING:
+    from playwright.async_api import BrowserContext, Page, Playwright
+
 _BROWSER_LOCK = asyncio.Lock()
-_login_playwright: Playwright | None = None
-_login_context: BrowserContext | None = None
+_login_playwright: Any = None
+_login_context: Any = None
+
+
+def is_playwright_available() -> bool:
+    if IS_VERCEL:
+        return False
+    try:
+        import playwright.async_api  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -91,6 +103,12 @@ async def _launch_persistent_chrome_or_chromium(
 async def launch_login_browser() -> str:
     """Open a visible Google Chrome window sharing data/browser_profile so the user can log into portals once."""
     global _login_playwright, _login_context
+    if not is_playwright_available():
+        raise RuntimeError(
+            "Open Login Browser requires running locally on your computer (.\\run.ps1); desktop Chrome cannot launch on Vercel serverless."
+        )
+    from playwright.async_api import async_playwright
+
     await close_login_browser()
 
     _login_playwright = await async_playwright().start()
@@ -121,8 +139,12 @@ async def launch_login_browser() -> str:
 
 
 @asynccontextmanager
-async def persistent_browser_context(headless: bool = True) -> AsyncIterator[BrowserContext]:
+async def persistent_browser_context(headless: bool = True) -> AsyncIterator[Any]:
     """Acquire exclusive access to data/browser_profile for Playwright automation."""
+    if not is_playwright_available():
+        raise RuntimeError("Playwright browser automation is unavailable in Vercel serverless mode.")
+    from playwright.async_api import async_playwright
+
     async with _BROWSER_LOCK:
         # Close interactive login browser if open so profile dir isn't locked
         await close_login_browser()
@@ -624,6 +646,8 @@ async def fetch_browser_portals(
     portal_targets = enabled & {"naukri", "naukrigulf", "indeed"}
     if not portal_targets:
         return [], []
+    if not is_playwright_available():
+        return [], ["[browser-portals] skipped on Vercel serverless (Playwright requires local desktop mode)."]
 
     jobs: list[JobRecord] = []
     logs: list[str] = []

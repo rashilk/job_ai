@@ -8,7 +8,7 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.config import BASE_DIR, SCREENSHOTS_DIR, TAILORED_DIR, UPLOADS_DIR, get_gemini_api_key
+from app.config import BASE_DIR, IS_VERCEL, SCREENSHOTS_DIR, TAILORED_DIR, UPLOADS_DIR, get_database_url, get_gemini_api_key
 from app.database import Database
 from app.models import (
     ApiResponse,
@@ -29,7 +29,7 @@ from app.services.applier import apply_to_job
 from app.services.gemini_service import GeminiService
 from app.services.pdf_parser import extract_text_from_pdf
 from app.services.pipeline import run_full_pipeline, tailor_single_job
-from app.services.portals import close_login_browser, launch_login_browser
+from app.services.portals import close_login_browser, is_playwright_available, launch_login_browser
 from app.services.resume_pdf import render_cover_letter_pdf, render_resume_pdf
 
 STATIC_DIR = BASE_DIR / "app" / "static"
@@ -54,6 +54,16 @@ async def index() -> HTMLResponse:
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/env")
+async def environment_info() -> dict[str, Any]:
+    return {
+        "vercel": IS_VERCEL,
+        "persistent_db": (not IS_VERCEL) or bool(get_database_url()),
+        "db_backend": "postgres" if db.is_pg else "sqlite",
+        "browser_auto_apply": is_playwright_available(),
+    }
 
 
 @app.get("/api/profile")
@@ -263,9 +273,16 @@ async def mark_job_applied(job_id: int) -> ApiResponse:
 @app.get("/api/jobs/{job_id}/resume-pdf")
 async def download_tailored_pdf(job_id: int) -> FileResponse:
     job = db.get_job(job_id)
-    if not job or not job.tailored_resume_path:
-        raise HTTPException(status_code=404, detail="Tailored resume not generated yet.")
-    pdf_path = Path(job.tailored_resume_path)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    pdf_path = Path(job.tailored_resume_path) if job.tailored_resume_path else Path("")
+    if not job.tailored_resume_path or not pdf_path.exists():
+        profile = db.get_profile()
+        if not profile.master_resume_text or not (profile.gemini_api_key or get_gemini_api_key()):
+            raise HTTPException(status_code=404, detail="Tailored resume not generated yet.")
+        gemini = GeminiService(api_key=profile.gemini_api_key, model=profile.gemini_model)
+        job = await tailor_single_job(db, profile, job, gemini)
+        pdf_path = Path(job.tailored_resume_path)
     if not pdf_path.exists():
         raise HTTPException(status_code=404, detail="Tailored PDF file missing on disk.")
     return FileResponse(str(pdf_path), media_type="application/pdf", filename=pdf_path.name)
@@ -504,6 +521,15 @@ async def start_run(req: RunRequest) -> ApiResponse:
             detail="Gemini API key is missing. Go to 'Sources & Rules', paste your Gemini API key, and click 'Save Settings'.",
         )
     _cancel_event.clear()
+    if IS_VERCEL:
+        await _background_run(req)
+        runs = db.list_runs(limit=1)
+        latest = runs[0] if runs else {}
+        return ApiResponse(
+            ok=True,
+            message=f"Vercel run {latest.get('status', 'completed')}: fetched={latest.get('fetched_count', 0)}, matched={latest.get('matched_count', 0)}, tailored={latest.get('tailored_count', 0)}.",
+            data=latest,
+        )
     _active_run_task = asyncio.create_task(_background_run(req))
     return ApiResponse(ok=True, message="Pipeline run started.")
 
@@ -529,8 +555,11 @@ async def clear_runs() -> ApiResponse:
 
 @app.post("/api/browser/login")
 async def open_login_browser() -> ApiResponse:
-    msg = await launch_login_browser()
-    return ApiResponse(ok=True, message=msg)
+    try:
+        msg = await launch_login_browser()
+        return ApiResponse(ok=True, message=msg)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/browser/close")

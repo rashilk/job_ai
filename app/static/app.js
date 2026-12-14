@@ -746,6 +746,23 @@ function startPolling() {
   }, 2500);
 }
 
+async function loadEnvironmentNotice() {
+  try {
+    const env = await api("/api/env");
+    const box = document.getElementById("envNotice");
+    if (!box) return;
+    if (env.vercel) {
+      const dbMsg = env.persistent_db
+        ? "Connected to persistent Postgres database."
+        : "Using temporary /tmp SQLite on Vercel — add a free Neon/Supabase DATABASE_URL + GEMINI_API_KEY in Vercel Environment Variables so your resume & applied jobs persist across deployments.";
+      box.textContent = `Vercel Serverless Mode: Job Finder, ATS Gap & Builder, and Cover Letter Generator are active. ${dbMsg} Desktop browser auto-apply & Open Login Browser require running locally (.\\run.ps1).`;
+      box.classList.remove("hidden");
+      const loginBtn = document.getElementById("loginBrowserBtn");
+      if (loginBtn) loginBtn.disabled = true;
+    }
+  } catch (e) {}
+}
+
 window.addEventListener("DOMContentLoaded", async () => {
   setupTabs();
   document.getElementById("profileForm").addEventListener("submit", saveProfileForms);
@@ -934,7 +951,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  await Promise.all([loadProfile(), loadStats(), loadJobs(), loadAppliedJobs()]);
+  await Promise.all([loadEnvironmentNotice(), loadProfile(), loadStats(), loadJobs(), loadAppliedJobs()]);
   const latest = await loadRuns();
   if (latest && latest.status === "running") startPolling();
 });

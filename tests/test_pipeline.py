@@ -614,3 +614,19 @@ def test_applied_jobs_preserved_on_delete_and_deduplicated(tmp_path: Path, monke
     assert ins == 0
     assert ex == 1
     assert test_db.is_already_applied(dup_same_title) is True
+
+
+def test_vercel_entrypoint_and_env_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from api.index import app as vercel_app
+
+    client = TestClient(vercel_app)
+    env_data = client.get("/api/env").json()
+    assert "vercel" in env_data
+    assert "persistent_db" in env_data
+    assert env_data["db_backend"] in ("sqlite", "postgres")
+
+    monkeypatch.setattr("app.main.IS_VERCEL", True)
+    monkeypatch.setattr("app.services.portals.IS_VERCEL", True)
+    login_resp = client.post("/api/browser/login")
+    assert login_resp.status_code == 400
+    assert "locally" in login_resp.json()["detail"].lower()
