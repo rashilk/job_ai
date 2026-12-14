@@ -33,10 +33,10 @@ from app.services.portals import close_login_browser, is_playwright_available, l
 from app.services.resume_pdf import render_cover_letter_pdf, render_resume_pdf
 
 STATIC_DIR = BASE_DIR / "app" / "static"
-STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Job AI — Automated Job Finder, Tailoring & Apply")
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 db = Database()
 db.stop_stale_runs()

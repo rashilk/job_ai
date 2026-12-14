@@ -8,7 +8,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 IS_VERCEL = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
-DATA_DIR = Path("/tmp/job_ai_data") if IS_VERCEL else (BASE_DIR / "data")
+_CANDIDATE_DATA_DIR = Path("/tmp/job_ai_data") if IS_VERCEL else (BASE_DIR / "data")
+try:
+    _CANDIDATE_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR = _CANDIDATE_DATA_DIR
+except OSError:
+    DATA_DIR = Path("/tmp/job_ai_data")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
 UPLOADS_DIR = DATA_DIR / "uploads"
 TAILORED_DIR = DATA_DIR / "tailored_resumes"
 SCREENSHOTS_DIR = DATA_DIR / "screenshots"

@@ -1,13 +1,10 @@
 {
   "functions": {
+    "app/main.py": {
+      "includeFiles": "app/static/**"
+    },
     "api/index.py": {
       "includeFiles": "app/static/**"
     }
-  },
-  "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/api/index"
-    }
-  ]
+  }
 }
