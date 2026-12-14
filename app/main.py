@@ -39,10 +39,27 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 db = Database()
-db.stop_stale_runs()
-_active_run_lock = asyncio.Lock()
-_cancel_event = asyncio.Event()
+try:
+    db.stop_stale_runs()
+except Exception:
+    pass
+_active_run_lock: Optional[asyncio.Lock] = None
+_cancel_event: Optional[asyncio.Event] = None
 _active_run_task: Optional[asyncio.Task[None]] = None
+
+
+def _get_run_lock() -> asyncio.Lock:
+    global _active_run_lock
+    if _active_run_lock is None:
+        _active_run_lock = asyncio.Lock()
+    return _active_run_lock
+
+
+def _get_cancel_event() -> asyncio.Event:
+    global _cancel_event
+    if _cancel_event is None:
+        _cancel_event = asyncio.Event()
+    return _cancel_event
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -65,8 +82,9 @@ async def health() -> dict[str, str]:
 async def environment_info() -> dict[str, Any]:
     return {
         "vercel": IS_VERCEL,
-        "persistent_db": (not IS_VERCEL) or bool(get_database_url()),
+        "persistent_db": (not IS_VERCEL) or (bool(get_database_url()) and db.is_pg),
         "db_backend": "postgres" if db.is_pg else "sqlite",
+        "db_error": db.pg_error,
         "browser_auto_apply": is_playwright_available(),
     }
 
@@ -501,21 +519,22 @@ async def view_screenshot(job_id: int) -> FileResponse:
 
 
 async def _background_run(req: RunRequest) -> None:
-    async with _active_run_lock:
+    async with _get_run_lock():
         await run_full_pipeline(
             db,
             auto_apply_override=req.auto_apply,
             max_applications_override=req.max_applications,
             min_match_score_override=req.min_match_score,
             dry_run=req.dry_run,
-            cancel_event=_cancel_event,
+            cancel_event=_get_cancel_event(),
         )
 
 
 @app.post("/api/runs")
 async def start_run(req: RunRequest) -> ApiResponse:
     global _active_run_task
-    if _active_run_lock.locked() or (_active_run_task is not None and not _active_run_task.done()):
+    lock = _get_run_lock()
+    if lock.locked() or (_active_run_task is not None and not _active_run_task.done()):
         raise HTTPException(status_code=409, detail="A job run is already in progress.")
     profile = db.get_profile()
     if not profile.master_resume_text:
@@ -525,7 +544,7 @@ async def start_run(req: RunRequest) -> ApiResponse:
             status_code=400,
             detail="Gemini API key is missing. Go to 'Sources & Rules', paste your Gemini API key, and click 'Save Settings'.",
         )
-    _cancel_event.clear()
+    _get_cancel_event().clear()
     if IS_VERCEL:
         await _background_run(req)
         runs = db.list_runs(limit=1)
@@ -541,9 +560,10 @@ async def start_run(req: RunRequest) -> ApiResponse:
 
 @app.post("/api/runs/stop")
 async def stop_run() -> ApiResponse:
-    if not _active_run_lock.locked() and (_active_run_task is None or _active_run_task.done()):
+    lock = _get_run_lock()
+    if not lock.locked() and (_active_run_task is None or _active_run_task.done()):
         return ApiResponse(ok=True, message="No active run is currently running.")
-    _cancel_event.set()
+    _get_cancel_event().set()
     return ApiResponse(ok=True, message="Stop signal sent. Waiting for current step to finish cleanly...")
 
 

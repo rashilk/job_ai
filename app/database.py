@@ -85,9 +85,18 @@ class Database:
         resolved_url = (database_url if database_url is not None else (get_database_url() if db_path is None else "")).strip()
         self.database_url = resolved_url
         self.is_pg = bool(resolved_url.startswith(("postgres://", "postgresql://")))
+        self.pg_error = ""
         self.db_path = db_path or DB_PATH
-        if not self.is_pg:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.is_pg:
+            try:
+                self._init_schema()
+                return
+            except Exception as exc:
+                self.pg_error = str(exc)
+                print(f"[DB] Postgres connection failed on startup, falling back to SQLite: {exc}", flush=True)
+                self.is_pg = False
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     def _raw_connect(self) -> Any:
