@@ -98,6 +98,25 @@
             <option value="filtered_out">Filtered Out</option>
             <option value="failed">Failed</option>
           </select>
+          <label for="countryFilter">Country:</label>
+          <select id="countryFilter">
+            <option value="all" selected>All Countries</option>
+            <option value="india">India</option>
+            <option value="uae">UAE</option>
+            <option value="remote">Remote</option>
+            <option value="other">Other</option>
+          </select>
+          <label for="sortFilter">Sort:</label>
+          <select id="sortFilter">
+            <option value="match_desc" selected>Highest Match %</option>
+            <option value="match_asc">Lowest Match %</option>
+            <option value="newest">Newest First</option>
+            <option value="country">Country (India / UAE)</option>
+            <option value="company">Company (A–Z)</option>
+            <option value="title">Title (A–Z)</option>
+            <option value="status">Status</option>
+          </select>
+          <span id="jobsCountLabel" class="hint" style="margin:0;white-space:nowrap;"></span>
         </div>
         <input id="searchInput" type="search" placeholder="Filter by title, company, or skill..." />
         <div class="filter-group">
@@ -367,7 +386,20 @@
           <p class="hint" style="margin:0;">Jobs move here automatically once applied. Protected when you click Delete All, and never matched again in future runs.</p>
         </div>
         <div class="filter-group">
-          <input id="appliedSearchInput" type="search" placeholder="Search applied jobs..." style="max-width:280px;" />
+          <select id="appliedCountryFilter" title="Filter applied jobs by country">
+            <option value="all" selected>All Countries</option>
+            <option value="india">India</option>
+            <option value="uae">UAE</option>
+            <option value="remote">Remote</option>
+            <option value="other">Other</option>
+          </select>
+          <select id="appliedSortFilter" title="Sort applied jobs">
+            <option value="newest" selected>Most Recent</option>
+            <option value="match_desc">Highest Match %</option>
+            <option value="country">Country (India / UAE)</option>
+            <option value="company">Company (A–Z)</option>
+          </select>
+          <input id="appliedSearchInput" type="search" placeholder="Search applied jobs..." style="max-width:240px;" />
           <button id="refreshAppliedBtn" type="button" class="btn btn-secondary">Refresh</button>
         </div>
       </div>

@@ -862,3 +862,7 @@ def test_multi_user_auth_isolation_and_legacy_migration(tmp_path: Path, monkeypa
     assert len(c1.get("/api/jobs").json()) == 1
     assert "Legacy Resume" in c1.get("/api/profile").json()["master_resume_text"]
     assert hash_password("pw11").startswith("pbkdf2_sha256$")
+
+    html = anon_client.get("/").text
+    for elem_id in ("countryFilter", "sortFilter", "appliedCountryFilter", "appliedSortFilter", "loginForm", "registerForm"):
+        assert f'id="{elem_id}"' in html

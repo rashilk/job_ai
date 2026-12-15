@@ -204,22 +204,103 @@ async function loadAppliedJobs() {
   renderAppliedJobs();
 }
 
+const _INDIA_LOC_RE = /\b(india|bengaluru|bangalore|mumbai|hyderabad|pune|chennai|delhi|new delhi|ncr|gurgaon|gurugram|noida|kochi|cochin|trivandrum|thiruvananthapuram|kolkata|calcutta|ahmedabad|jaipur|chandigarh|indore|coimbatore|nagpur|surat|vadodara|karnataka|maharashtra|tamil nadu|telangana|kerala)\b/;
+const _UAE_LOC_RE = /\b(uae|u\.a\.e\.|united arab emirates|dubai|abu dhabi|abudhabi|sharjah|ajman|ras al khaimah|fujairah|umm al quwain|al ain|jebel ali|difc|emirates)\b/;
+const _REMOTE_LOC_RE = /\b(remote|worldwide|anywhere|work from home|wfh|distributed)\b/;
+
+function isRemoteJob(job) {
+  return !!job.remote || _REMOTE_LOC_RE.test(`${job.location || ""} ${job.title || ""}`.toLowerCase());
+}
+
+function detectJobCountry(job) {
+  const loc = (job.location || "").toLowerCase();
+  const title = (job.title || "").toLowerCase();
+  const url = `${job.apply_url || ""} ${job.url || ""}`.toLowerCase();
+  const src = (job.source || "").toLowerCase();
+
+  if (_INDIA_LOC_RE.test(loc) || _INDIA_LOC_RE.test(title)) return { key: "india", label: "India" };
+  if (_UAE_LOC_RE.test(loc) || _UAE_LOC_RE.test(title)) return { key: "uae", label: "UAE" };
+  if (url.includes("naukri.com") || url.includes("in.indeed.com") || url.includes("in.talent.com") || url.includes("/in/jobs")) {
+    return { key: "india", label: "India" };
+  }
+  if (url.includes("naukrigulf.com") || url.includes("ae.indeed.com") || url.includes("uae.talent.com") || url.includes("/en/uae/")) {
+    return { key: "uae", label: "UAE" };
+  }
+  if (src === "naukri" && (!loc || loc === "india")) return { key: "india", label: "India" };
+  if (src === "naukrigulf" && (!loc || loc.includes("uae") || loc.includes("gulf"))) return { key: "uae", label: "UAE" };
+  if (isRemoteJob(job)) return { key: "remote", label: "Remote" };
+  return { key: "other", label: "Other" };
+}
+
+function matchesCountryFilter(job, countryFilter) {
+  if (!countryFilter || countryFilter === "all") return true;
+  if (countryFilter === "remote") return isRemoteJob(job);
+  return detectJobCountry(job).key === countryFilter;
+}
+
+function sortJobsList(list, sortMode) {
+  const countryOrder = { india: 1, uae: 2, remote: 3, other: 4 };
+  const statusOrder = {
+    applied: 1,
+    tailored: 2,
+    matched: 3,
+    needs_manual_action: 4,
+    discovered: 5,
+    filtered_out: 6,
+    failed: 7,
+  };
+  return list.slice().sort((a, b) => {
+    switch (sortMode) {
+      case "match_asc":
+        return (a.match_score || 0) - (b.match_score || 0) || (b.id || 0) - (a.id || 0);
+      case "newest":
+        return (b.id || 0) - (a.id || 0);
+      case "country": {
+        const ca = countryOrder[detectJobCountry(a).key] || 9;
+        const cb = countryOrder[detectJobCountry(b).key] || 9;
+        return ca - cb || (b.match_score || 0) - (a.match_score || 0) || (b.id || 0) - (a.id || 0);
+      }
+      case "company":
+        return (a.company || "").localeCompare(b.company || "") || (b.match_score || 0) - (a.match_score || 0);
+      case "title":
+        return (a.title || "").localeCompare(b.title || "") || (b.match_score || 0) - (a.match_score || 0);
+      case "status":
+        return (statusOrder[a.status] || 9) - (statusOrder[b.status] || 9) || (b.match_score || 0) - (a.match_score || 0);
+      case "match_desc":
+      default:
+        return (b.match_score || 0) - (a.match_score || 0) || (b.id || 0) - (a.id || 0);
+    }
+  });
+}
+
+function filterAndSortJobs(list, { search = "", country = "all", sort = "match_desc" } = {}) {
+  const q = search.trim().toLowerCase();
+  const filtered = list.filter((j) => {
+    if (!matchesCountryFilter(j, country)) return false;
+    if (!q) return true;
+    return `${j.title} ${j.company} ${j.location} ${j.source} ${(j.tags || []).join(" ")} ${(j.matched_skills || []).join(" ")}`
+      .toLowerCase()
+      .includes(q);
+  });
+  return sortJobsList(filtered, sort);
+}
+
 function renderAppliedJobs() {
   const tbody = document.getElementById("appliedTableBody");
   if (!tbody) return;
-  const q = (document.getElementById("appliedSearchInput")?.value || "").trim().toLowerCase();
-  const filtered = state.appliedJobs.filter((j) => {
-    if (!q) return true;
-    return `${j.title} ${j.company} ${j.source} ${j.location}`.toLowerCase().includes(q);
-  });
+  const q = document.getElementById("appliedSearchInput")?.value || "";
+  const country = document.getElementById("appliedCountryFilter")?.value || "all";
+  const sort = document.getElementById("appliedSortFilter")?.value || "newest";
+  const filtered = filterAndSortJobs(state.appliedJobs, { search: q, country, sort });
 
   if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty">No applied jobs yet.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" class="empty">No applied jobs matching these filters.</td></tr>`;
     return;
   }
 
   tbody.innerHTML = filtered
     .map((j) => {
+      const countryInfo = detectJobCountry(j);
       const pdfBtn = j.tailored_resume_path
         ? `<a class="btn btn-secondary btn-sm" href="/api/jobs/${j.id}/resume-pdf" target="_blank">Resume PDF</a>`
         : "";
@@ -237,7 +318,7 @@ function renderAppliedJobs() {
             <div class="job-meta">${escapeHtml(j.company)}</div>
           </td>
           <td>
-            <div>${escapeHtml(j.source)}</div>
+            <div>${escapeHtml(j.source)} <span class="chip">${escapeHtml(countryInfo.label)}</span></div>
             <div class="job-meta">${escapeHtml(j.location)}</div>
           </td>
           <td>
@@ -261,10 +342,10 @@ function renderAppliedJobs() {
 }
 
 function getFilteredJobs() {
-  const q = document.getElementById("searchInput").value.trim().toLowerCase();
-  return state.jobs.filter((j) => {
-    if (!q) return true;
-    return `${j.title} ${j.company} ${j.tags.join(" ")} ${j.matched_skills.join(" ")}`.toLowerCase().includes(q);
+  return filterAndSortJobs(state.jobs, {
+    search: document.getElementById("searchInput")?.value || "",
+    country: document.getElementById("countryFilter")?.value || "all",
+    sort: document.getElementById("sortFilter")?.value || "match_desc",
   });
 }
 
@@ -290,6 +371,10 @@ function updateSelectionControls() {
 function renderJobs() {
   const tbody = document.getElementById("jobsTableBody");
   const filtered = getFilteredJobs();
+  const countEl = document.getElementById("jobsCountLabel");
+  if (countEl) {
+    countEl.textContent = state.jobs.length ? `Showing ${filtered.length} of ${state.jobs.length}` : "";
+  }
 
   if (!filtered.length) {
     const hasResume = !!(state.profile && (state.profile.master_resume_text || state.profile.structured_resume));
@@ -306,6 +391,8 @@ function renderJobs() {
   tbody.innerHTML = filtered
     .map((j) => {
       const checked = state.selectedJobIds.has(j.id) ? "checked" : "";
+      const countryInfo = detectJobCountry(j);
+      const remoteChip = isRemoteJob(j) && countryInfo.key !== "remote" ? ` <span class="chip chip-ok">Remote</span>` : "";
       const pdfBtn = j.tailored_resume_path
         ? `<a class="btn btn-secondary btn-sm" href="/api/jobs/${j.id}/resume-pdf" target="_blank">PDF</a>`
         : "";
@@ -325,7 +412,7 @@ function renderJobs() {
             ${j.application_notes ? `<div class="job-meta">${escapeHtml(j.application_notes.slice(0, 120))}</div>` : ""}
           </td>
           <td>
-            <div>${escapeHtml(j.source)}</div>
+            <div>${escapeHtml(j.source)} <span class="chip">${escapeHtml(countryInfo.label)}</span>${remoteChip}</div>
             <div class="job-meta">${escapeHtml(j.location)}</div>
           </td>
           <td><span class="badge badge-${escapeHtml(j.status)}">${escapeHtml(j.status.replaceAll("_", " "))}</span></td>
@@ -834,6 +921,11 @@ window.addEventListener("DOMContentLoaded", async () => {
     state.selectedJobIds.clear();
     loadJobs();
   });
+  document.getElementById("countryFilter").addEventListener("change", () => {
+    state.selectedJobIds.clear();
+    renderJobs();
+  });
+  document.getElementById("sortFilter").addEventListener("change", renderJobs);
   document.getElementById("searchInput").addEventListener("input", renderJobs);
   document.getElementById("selectAllJobs").addEventListener("change", (e) => toggleSelectAllVisible(e.target.checked));
   document.getElementById("selectAllBtn").addEventListener("click", () => toggleSelectAllVisible());
@@ -846,6 +938,8 @@ window.addEventListener("DOMContentLoaded", async () => {
     document.querySelectorAll(".src-chk").forEach((c) => (c.checked = false));
   });
   document.getElementById("refreshJobsBtn").addEventListener("click", () => Promise.all([loadJobs(), loadAppliedJobs(), loadStats()]));
+  document.getElementById("appliedCountryFilter").addEventListener("change", renderAppliedJobs);
+  document.getElementById("appliedSortFilter").addEventListener("change", renderAppliedJobs);
   document.getElementById("appliedSearchInput").addEventListener("input", renderAppliedJobs);
   document.getElementById("refreshAppliedBtn").addEventListener("click", () => Promise.all([loadAppliedJobs(), loadStats()]));
   document.getElementById("refreshRunsBtn").addEventListener("click", loadRuns);
